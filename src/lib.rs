@@ -42,6 +42,7 @@ mod ofd_sign;
 mod font_provider;
 mod font_embed;
 mod search_ui;
+mod seal_menu;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -398,6 +399,42 @@ pub fn select_seal_at(page: i32, canvas_w: f64, canvas_h: f64, x: f64, y: f64) -
 pub fn clear_seal_selection() {
     with_engine(|engine| engine.doc.clear_seal_selection());
     refresh_render();
+}
+
+/// 右键签章：引擎命中并选中，命中后在 Rust 层弹出"验证/属性"右键菜单。
+/// 前端只传 canvas CSS 尺寸、canvas 内相对坐标和视口坐标；命中返回 true。
+#[wasm_bindgen]
+pub fn show_seal_context_menu(
+    page: i32,
+    canvas_w: f64,
+    canvas_h: f64,
+    x: f64,
+    y: f64,
+    client_x: f64,
+    client_y: f64,
+) -> bool {
+    if page < 0 {
+        seal_menu::hide();
+        return false;
+    }
+    let hit = with_engine(|e| e.doc.select_seal_at(page as u32, canvas_w, canvas_h, x, y));
+    refresh_render();
+    match hit {
+        Some(json) => {
+            let _ = seal_menu::show(&json, client_x, client_y);
+            true
+        }
+        None => {
+            seal_menu::hide();
+            false
+        }
+    }
+}
+
+/// 隐藏签章右键菜单
+#[wasm_bindgen]
+pub fn hide_seal_context_menu() {
+    seal_menu::hide();
 }
 
 /// 获取下一页注释节点

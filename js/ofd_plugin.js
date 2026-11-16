@@ -207,6 +207,16 @@ function createOFDPlugin(wasmModule) {
     return mod.clear_seal_selection();
   }
 
+  /** 右键签章：引擎命中/选中并在 Rust 层弹出"验证/属性"菜单，命中返回 true */
+  function ShowSealContextMenu(page, canvasW, canvasH, x, y, clientX, clientY) {
+    return mod.show_seal_context_menu(page, canvasW, canvasH, x, y, clientX, clientY);
+  }
+
+  /** 隐藏签章右键菜单 */
+  function HideSealContextMenu() {
+    return mod.hide_seal_context_menu();
+  }
+
   async function GetNextNote(nodeType, index, param) {
     return mod.get_next_note(nodeType, index, param);
   }
@@ -475,6 +485,8 @@ function createOFDPlugin(wasmModule) {
     HitTestSeal,
     SelectSealAt,
     ClearSealSelection,
+    ShowSealContextMenu,
+    HideSealContextMenu,
     GetNextNote,
     DeleteNote,
 

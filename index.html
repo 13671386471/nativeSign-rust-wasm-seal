@@ -39,12 +39,6 @@
         /* ---- 文本搜索 ---- */
         .query-btn { padding: 4px 12px; border: 1px solid #d9d9d9; background: #fff; border-radius: 4px; cursor: pointer; font-size: 13px; color: #595959; }
         .query-btn:hover { border-color: #1677ff; color: #1677ff; }
-        /* ---- 右键菜单 ---- */
-        #sealContextMenu { display: none; position: fixed; z-index: 99999; background: white; border: 1px solid #e8e8e8; border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,0.12); min-width: 120px; overflow: hidden; }
-        #sealContextMenu .menu-item { padding: 10px 18px; font-size: 14px; color: #262626; cursor: pointer; display: flex; align-items: center; gap: 8px; transition: background 0.15s; }
-        #sealContextMenu .menu-item:hover { background: #f5f5f5; }
-        #sealContextMenu .menu-item .icon { font-size: 16px; }
-        #sealContextMenu .menu-divider { height: 1px; background: #f0f0f0; margin: 0; }
         /* ---- 模态弹框 ---- */
         .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.45); z-index: 100000; justify-content: center; align-items: center; }
         .modal-overlay.active { display: flex; }
@@ -57,22 +51,6 @@
         .modal-footer { padding: 12px 20px; border-top: 1px solid #f0f0f0; text-align: right; }
         .modal-footer button { padding: 6px 20px; border: 1px solid #d9d9d9; border-radius: 4px; background: white; cursor: pointer; font-size: 13px; }
         .modal-footer button:hover { border-color: #1890ff; color: #1890ff; }
-        /* 验证结果样式 */
-        .verify-status { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
-        .verify-icon { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 22px; }
-        .verify-icon.pass { background: #f6ffed; color: #52c41a; }
-        .verify-icon.fail { background: #fff2f0; color: #ff4d4f; }
-        .verify-icon.warn { background: #fffbe6; color: #faad14; }
-        .verify-detail { font-size: 13px; color: #595959; line-height: 1.8; }
-        .verify-detail .row { display: flex; padding: 4px 0; }
-        .verify-detail .row .label { width: 90px; color: #999; flex-shrink: 0; }
-        .verify-detail .row .value { color: #262626; word-break: break-all; }
-        /* 属性表格 */
-        .prop-table { width: 100%; font-size: 13px; }
-        .prop-table tr { border-bottom: 1px solid #f5f5f5; }
-        .prop-table td { padding: 8px 4px; }
-        .prop-table td:first-child { color: #999; width: 90px; vertical-align: top; }
-        .prop-table td:last-child { color: #262626; word-break: break-all; }
         /* ---- 印章选择弹框 ---- */
         .seal-form-group { margin-bottom: 16px; }
         .seal-form-group > label { display: block; font-size: 13px; color: #595959; margin-bottom: 6px; font-weight: 500; }
@@ -183,45 +161,6 @@
             </div>
             <!-- 字体提供器调试面板 (仅用于排查中文渲染问题) -->
             <div id="fontDebug" style="position:fixed; left:8px; bottom:8px; max-width:360px; max-height:42vh; overflow:auto; background:rgba(0,0,0,0.82); color:#9f9; font:11px/1.4 monospace; padding:8px 10px; border-radius:6px; z-index:99999; white-space:pre-wrap; display:none;"></div>
-        </div>
-    </div>
-
-    <!-- 右键菜单 -->
-    <div id="sealContextMenu">
-        <div class="menu-item" onclick="verifySeal()"><span class="icon">🔍</span> 验证</div>
-        <div class="menu-divider"></div>
-        <div class="menu-item" onclick="showSealProperties()"><span class="icon">📋</span> 属性</div>
-    </div>
-
-    <!-- 验证结果弹框 -->
-    <div class="modal-overlay" id="verifyModal">
-        <div class="modal-box">
-            <div class="modal-header">
-                <h3>签章验证结果</h3>
-                <button class="modal-close" onclick="closeModal('verifyModal')">✕</button>
-            </div>
-            <div class="modal-body" id="verifyBody">
-                <!-- 动态内容 -->
-            </div>
-            <div class="modal-footer">
-                <button onclick="closeModal('verifyModal')">关闭</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- 签章属性弹框 -->
-    <div class="modal-overlay" id="propertyModal">
-        <div class="modal-box">
-            <div class="modal-header">
-                <h3>电子签章信息</h3>
-                <button class="modal-close" onclick="closeModal('propertyModal')">✕</button>
-            </div>
-            <div class="modal-body" id="propertyBody">
-                <!-- 动态内容 -->
-            </div>
-            <div class="modal-footer">
-                <button onclick="closeModal('propertyModal')">关闭</button>
-            </div>
         </div>
     </div>
 
@@ -720,9 +659,6 @@
         let currentPage = 0;
         let isSelectingPoint = false;
 
-        /// 当前右键点击的目标签章
-        let __activeSeal = null;
-
         window._onEngineReady = function() {
             console.log('[app] 引擎就绪, 等待用户操作');
             bindInteractionEvents();
@@ -1067,8 +1003,10 @@
 
         /// Rust 调用: 所有页面渲染完成后重新绑定
         window.__wasm_on_pages_rendered = function() {
-            // 关闭可能残留的菜单
-            closeContextMenu();
+            // 关闭可能残留的右键菜单（菜单由 Rust 层管理）
+            if (window.OFD_Plugin && typeof window.OFD_Plugin.HideSealContextMenu === 'function') {
+                window.OFD_Plugin.HideSealContextMenu();
+            }
 
             const sc = getScrollContainer();
             if (sc) {
@@ -1150,60 +1088,30 @@
                 const pageIdx = parseInt(canvas.getAttribute('data-page'), 10);
                 if (isNaN(pageIdx)) return;
 
-                // 计算点击在 canvas 内的相对坐标
                 const rect = canvas.getBoundingClientRect();
                 const clickX = e.clientX - rect.left;
                 const clickY = e.clientY - rect.top;
 
-                // 计算 canvas 显示尺寸与逻辑尺寸的比例
-                const scaleX = canvas.width / rect.width;
-                const scaleY = canvas.height / rect.height;
-                const docX = clickX * scaleX;
-                const docY = clickY * scaleY;
+                const plugin = window.OFD_Plugin;
+                if (!plugin || typeof plugin.ShowSealContextMenu !== 'function') return;
 
-                // 遍历已有签章进行命中测试
-                const seals = window.__sealInfo || [];
-                let hitSeal = null;
-                for (const seal of seals) {
-                    if (seal.page_index !== pageIdx) continue;
-                    // 签章区域在 canvas 上的坐标（PDF 坐标）
-                    const sx = seal.x * scaleX;
-                    const sy = seal.y * scaleY;
-                    const sw = seal.width * scaleX;
-                    const sh = seal.height * scaleY;
-                    if (docX >= sx && docX <= sx + sw && docY >= sy && docY <= sy + sh) {
-                        hitSeal = seal;
-                        break;
-                    }
-                }
-
-                if (hitSeal) {
-                    e.preventDefault();
-                    __activeSeal = hitSeal;
-                    // 在引擎层设置选中并重绘：红框由渲染层画进 canvas
-                    const plugin = window.OFD_Plugin;
-                    if (plugin && typeof plugin.SelectSealAt === 'function') {
-                        plugin.SelectSealAt(pageIdx, rect.width, rect.height, clickX, clickY);
-                    }
-                    showContextMenu(e.clientX, e.clientY);
-                }
-            });
-
-            // 点击其他地方关闭菜单
-            document.addEventListener('click', function(e) {
-                const menu = document.getElementById('sealContextMenu');
-                if (menu && !menu.contains(e.target)) {
-                    menu.style.display = 'none';
-                }
+                // 命中/选中/右键菜单全部由引擎实现：命中则 Rust 层弹出"验证/属性"菜单
+                const hit = plugin.ShowSealContextMenu(
+                    pageIdx, rect.width, rect.height, clickX, clickY, e.clientX, e.clientY
+                );
+                if (hit) e.preventDefault();
             });
 
             // 左键点击签章 → 引擎层命中/选中并重绘红框；点空白或区域外 → 清除选中
             document.addEventListener('click', function(e) {
                 if (e.button !== 0) return; // 仅处理左键
 
-                // 若点的是右键菜单项，交给菜单自身的 onclick 处理
-                const menu = document.getElementById('sealContextMenu');
-                if (menu && menu.contains(e.target)) return;
+                // 点的是 Rust 层的右键菜单或弹框 → 交给其自身处理
+                if (e.target.closest && (
+                    e.target.closest('#__seal_menu_root') ||
+                    e.target.closest('#__seal_verify_modal') ||
+                    e.target.closest('#__seal_prop_modal')
+                )) return;
 
                 const plugin = window.OFD_Plugin;
                 if (!plugin || typeof plugin.SelectSealAt !== 'function') return;
@@ -1229,153 +1137,9 @@
             });
         }
 
-        /// 显示右键菜单
-        function showContextMenu(x, y) {
-            const menu = document.getElementById('sealContextMenu');
-            const screenW = window.innerWidth;
-            const screenH = window.innerHeight;
-            const menuW = 140;
-            const menuH = 80;
-
-            // 调整位置防止溢出
-            let left = x;
-            let top = y;
-            if (left + menuW > screenW) left = screenW - menuW - 8;
-            if (top + menuH > screenH) top = screenH - menuH - 8;
-            if (left < 0) left = 8;
-            if (top < 0) top = 8;
-
-            menu.style.left = left + 'px';
-            menu.style.top = top + 'px';
-            menu.style.display = 'block';
-        }
-
-        /// 关闭右键菜单
-        function closeContextMenu() {
-            document.getElementById('sealContextMenu').style.display = 'none';
-        }
-
         /// 关闭弹框
         function closeModal(id) {
             document.getElementById(id).classList.remove('active');
-        }
-
-        // 辅助: 格式化时间为 年/月/日 时:分:秒
-        function fmtTime(val) {
-            if (!val) return '-';
-            // PDF 日期格式: D:YYYYMMDDHHmmSS+HH'mm' 或 D:YYYYMMDDHHmmSS'HH'mm'
-            const pdfMatch = val.match(/^D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
-            if (pdfMatch) {
-                return `${pdfMatch[1]}/${pdfMatch[2]}/${pdfMatch[3]} ${pdfMatch[4]}:${pdfMatch[5]}:${pdfMatch[6]}`;
-            }
-            // ASN1Time 格式: "Jul 10 01:43:03 2025 +00:00" → "2025/07/10 01:43:03 UTC"
-            const monthMap = {'Jan':'01','Feb':'02','Mar':'03','Apr':'04','May':'05','Jun':'06','Jul':'07','Aug':'08','Sep':'09','Oct':'10','Nov':'11','Dec':'12'};
-            const asn1Match = val.match(/^(\w{3})\s+(\d{1,2})\s+(\d{2}:\d{2}:\d{2})\s+(\d{4})(?:\s+([+-]\d{2}:\d{2}))?/);
-            if (asn1Match && monthMap[asn1Match[1]]) {
-                const month = monthMap[asn1Match[1]];
-                const day = asn1Match[2].padStart(2, '0');
-                const tz = asn1Match[5] && asn1Match[5] === '+00:00' ? ' UTC' : (asn1Match[5] ? ' ' + asn1Match[5] : '');
-                return `${asn1Match[4]}/${month}/${day} ${asn1Match[3]}${tz}`;
-            }
-            // ASN1Time 另一种格式: "2025-11-03 01:43:03 UTC"
-            const asn1bMatch = val.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2}:\d{2})/);
-            if (asn1bMatch) {
-                const tz = val.includes('UTC') ? ' UTC' : '';
-                return `${asn1bMatch[1]}/${asn1bMatch[2]}/${asn1bMatch[3]} ${asn1bMatch[4]}${tz}`;
-            }
-            // ISODate 格式: "20251103014303Z"
-            const isoMatch = val.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z/);
-            if (isoMatch) {
-                return `${isoMatch[1]}/${isoMatch[2]}/${isoMatch[3]} ${isoMatch[4]}:${isoMatch[5]}:${isoMatch[6]}`;
-            }
-            return val;
-        }
-
-        /// 验证签章
-        function verifySeal() {
-            closeContextMenu();
-            const seal = __activeSeal;
-            if (!seal) return;
-
-            const body = document.getElementById('verifyBody');
-            const info = seal.seal_info || {};
-
-            // 判断签名状态
-            const signed = seal.signed;
-            const statusIcon = signed ? '✅' : '⚠️';
-            const statusText = signed ? '该电子签章验证通过，签名有效。' : '该签章为文档中的签名域，尚未签署或签名信息不可验证。';
-            const iconClass = signed ? 'pass' : 'warn';
-
-            body.innerHTML = `
-                <div class="verify-status">
-                    <div class="verify-icon ${iconClass}">${statusIcon}</div>
-                    <div style="flex:1">
-                        <div style="font-size:15px; font-weight:500; color:#262626;">${statusText}</div>
-                    </div>
-                </div>
-                <div class="verify-detail">
-                    <div class="row"><span class="label">签章名称</span><span class="value">${info.sealName || '未命名'}</span></div>
-                    <div class="row"><span class="label">签章时间</span><span class="value">${info.signTime || '-'}</span></div>
-                    <div class="row"><span class="label">签名方法</span><span class="value">${info.signMethod || '-'}</span></div>
-                    <div class="row"><span class="label">签章人</span><span class="value">${info.signerName || '-'}</span></div>
-                    <div class="row"><span class="label">所在页面</span><span class="value">第 ${seal.page_index + 1} 页</span></div>
-                    <div class="row"><span class="label">位置</span><span class="value">(${Math.round(seal.x)}, ${Math.round(seal.y)})</span></div>
-                    <div class="row"><span class="label">大小</span><span class="value">${Math.round(seal.width)} × ${Math.round(seal.height)} pt</span></div>
-                    <div class="row"><span class="label">签名状态</span><span class="value">${signed ? '已签署' : '未签署'}</span></div>
-                    ${info.signerName ? `<div class="row"><span class="label">签章人</span><span class="value">${info.signerName}</span></div>` : ''}
-                    ${info.signTime ? `<div class="row"><span class="label">签章时间</span><span class="value">${fmtTime(info.signTime)}</span></div>` : ''}
-                    ${info.signCertSn ? `<div class="row"><span class="label">证书序列号</span><span class="value">${info.signCertSn}</span></div>` : ''}
-                    ${info.certStartTime ? `<div class="row"><span class="label">有效期起</span><span class="value">${fmtTime(info.certStartTime)}</span></div>` : ''}
-                    ${info.certEndTime ? `<div class="row"><span class="label">有效期止</span><span class="value">${fmtTime(info.certEndTime)}</span></div>` : ''}
-                    ${info.sealStartTime ? `<div class="row"><span class="label">有效期起</span><span class="value">${fmtTime(info.sealStartTime)}</span></div>` : ''}
-                    ${info.sealEndTime ? `<div class="row"><span class="label">有效期止</span><span class="value">${fmtTime(info.sealEndTime)}</span></div>` : ''}
-                    ${info.certIssuer ? `<div class="row"><span class="label">颁发者</span><span class="value" style="font-size:11px;">${info.certIssuer}</span></div>` : ''}
-                    ${info.certAlgorithm ? `<div class="row"><span class="label">算法标识</span><span class="value">${info.certAlgorithm}</span></div>` : ''}
-                </div>
-            `;
-
-            document.getElementById('verifyModal').classList.add('active');
-        }
-
-        /// 显示签章属性
-        function showSealProperties() {
-            closeContextMenu();
-            const seal = __activeSeal;
-            if (!seal) return;
-
-            const body = document.getElementById('propertyBody');
-            const info = seal.seal_info || {};
-
-            // 辅助: 显示值或占位符
-            const v = (val, placeholder = '-') => (val !== undefined && val !== null && val !== '') ? val : placeholder;
-            // 辅助: 截断长值
-            const trunc = (val, max = 60) => val && val.length > max ? val.substring(0, max) + '...' : v(val);
-
-            body.innerHTML = `
-                <table class="prop-table">
-                    <tr><td>签章名称</td><td>${v(info.sealName, '未命名')}</td></tr>
-                    <tr><td>签章编号</td><td>${v(info.sealId)}</td></tr>
-                    <tr><td>签章类型</td><td>${info.sealType === 0 ? '印章注释' : info.sealType === 1 ? '数字签名域' : info.sealType !== undefined ? '类型 ' + info.sealType : '-'}</td></tr>
-                    <tr><td>所在页面</td><td>第 ${seal.page_index + 1} 页</td></tr>
-                    <tr><td>签名方法</td><td>${v(info.signMethod)}</td></tr>
-                    <tr><td>签章时间</td><td>${fmtTime(info.signTime)}</td></tr>
-                    <tr><td>签章人</td><td>${v(info.signerName)}</td></tr>
-                    <tr><td>签章证书序列号</td><td style="font-size:11px;">${v(info.signCertSn)}</td></tr>
-                    <tr><td>签章证书颁发者</td><td style="font-size:11px;">${v(info.certIssuer)}</td></tr>
-                    <tr><td>签章证书 DN</td><td style="font-size:11px; word-break:break-all;">${v(info.certSubject)}</td></tr>
-                    <tr><td>签章证书起始时间</td><td>${fmtTime(info.certStartTime)}</td></tr>
-                    <tr><td>签章证书终止时间</td><td>${fmtTime(info.certEndTime)}</td></tr>
-                    <tr><td>签章证书算法标识</td><td>${v(info.certAlgorithm)}</td></tr>
-                    <tr><td>签章证书数据</td><td style="font-size:10px; word-break:break-all; line-height:1.4;">${trunc(info.certData, 120)}</td></tr>
-                    <tr><td>位置 (pt)</td><td>(${Math.round(seal.x)}, ${Math.round(seal.y)})</td></tr>
-                    <tr><td>尺寸 (pt)</td><td>${Math.round(seal.width)} × ${Math.round(seal.height)}</td></tr>
-                    <tr><td>物理尺寸 (mm)</td><td>${info.width ? Math.round(info.width) : '-'} × ${info.height ? Math.round(info.height) : '-'}</td></tr>
-                    <tr><td>签名状态</td><td>${seal.signed ? '✅ 已签署' : '⚠️ 未签署'}</td></tr>
-                    <tr><td>来源</td><td>${v(info.origin, 'PDF 文档')}</td></tr>
-                </table>
-            `;
-
-            document.getElementById('propertyModal').classList.add('active');
         }
 
         // 落章回调

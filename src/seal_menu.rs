@@ -1,0 +1,375 @@
+//! 签章右键菜单 + 验证/属性弹框 —— 全部由 Rust/web-sys 构建。
+//! 前端只在 contextmenu 时调用 show_seal_context_menu()，命中/选中/菜单/弹框都在引擎层完成。
+
+use std::cell::RefCell;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use web_sys::{Document, Element};
+
+thread_local! {
+    static MENU_KEEP: RefCell<Vec<Closure<dyn FnMut()>>> = RefCell::new(Vec::new());
+    static DIALOG_KEEP: RefCell<Vec<Closure<dyn FnMut()>>> = RefCell::new(Vec::new());
+}
+
+const MENU_ID: &str = "__seal_menu_root";
+const VERIFY_ID: &str = "__seal_verify_modal";
+const PROP_ID: &str = "__seal_prop_modal";
+const FONT: &str = "'PingFang SC','Microsoft YaHei',sans-serif";
+
+fn doc() -> Result<Document, JsValue> {
+    web_sys::window()
+        .ok_or_else(|| JsValue::from_str("无 window"))?
+        .document()
+        .ok_or_else(|| JsValue::from_str("无 document"))
+}
+
+fn remove_by_id(d: &Document, id: &str) {
+    if let Some(el) = d.get_element_by_id(id) {
+        if let Some(parent) = el.parent_node() {
+            let _ = parent.remove_child(&el);
+        }
+    }
+}
+
+fn viewport() -> (f64, f64) {
+    let w = web_sys::window();
+    let vw = w.as_ref().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).unwrap_or(1024.0);
+    let vh = w.as_ref().and_then(|w| w.inner_height().ok()).and_then(|v| v.as_f64()).unwrap_or(768.0);
+    (vw, vh)
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn nonempty(s: &str, default: &str) -> String {
+    if s.trim().is_empty() { default.to_string() } else { s.to_string() }
+}
+
+/// 时间格式化：把 PDF / ASN.1 / ISO 时间转成 "YYYY/MM/DD HH:MM:SS"
+fn fmt_time(val: &str) -> String {
+    if val.is_empty() {
+        return "-".to_string();
+    }
+    if !val.is_ascii() {
+        return val.to_string();
+    }
+    let b = val.as_bytes();
+
+    // PDF: D:YYYYMMDDHHmmSS...
+    if val.starts_with("D:") && val.len() >= 16 {
+        let t = &val[2..16];
+        if t.bytes().all(|c| c.is_ascii_digit()) {
+            return format!("{}/{}/{} {}:{}:{}", &t[0..4], &t[4..6], &t[6..8], &t[8..10], &t[10..12], &t[12..14]);
+        }
+    }
+    // ISO 紧凑: YYYYMMDDHHMMSSZ
+    if val.len() >= 15 && val.ends_with('Z') && val[..14].bytes().all(|c| c.is_ascii_digit()) {
+        let t = &val[..14];
+        return format!("{}/{}/{} {}:{}:{}", &t[0..4], &t[4..6], &t[6..8], &t[8..10], &t[10..12], &t[12..14]);
+    }
+    // "YYYY-MM-DD HH:MM:SS[ UTC]"
+    if val.len() >= 19 && b[4] == b'-' && b[7] == b'-' {
+        let tz = if val.contains("UTC") { " UTC" } else { "" };
+        return format!("{}/{}/{} {}{}", &val[0..4], &val[5..7], &val[8..10], &val[11..19], tz);
+    }
+    // "Mon DD HH:MM:SS YYYY ..."
+    let parts: Vec<&str> = val.split_whitespace().collect();
+    if parts.len() >= 4 {
+        let months = [
+            ("Jan", "01"), ("Feb", "02"), ("Mar", "03"), ("Apr", "04"), ("May", "05"), ("Jun", "06"),
+            ("Jul", "07"), ("Aug", "08"), ("Sep", "09"), ("Oct", "10"), ("Nov", "11"), ("Dec", "12"),
+        ];
+        if let Some((_, m)) = months.iter().find(|(a, _)| *a == parts[0]) {
+            let day = format!("{:0>2}", parts[1]);
+            return format!("{}/{}/{} {}", parts[3], m, day, parts[2]);
+        }
+    }
+    val.to_string()
+}
+
+fn row(label: &str, value: &str) -> String {
+    format!(
+        r#"<div style="display:flex;padding:4px 0;"><span style="width:96px;color:#999;flex-shrink:0;">{}</span><span style="color:#262626;word-break:break-all;">{}</span></div>"#,
+        esc(label),
+        esc(value)
+    )
+}
+
+fn prop_row(label: &str, value: &str, small: bool) -> String {
+    let style = if small { "font-size:11px;" } else { "" };
+    format!(
+        r#"<tr><td style="color:#999;width:110px;vertical-align:top;padding:6px 4px;border-bottom:1px solid #f5f5f5;">{}</td><td style="color:#262626;word-break:break-all;padding:6px 4px;border-bottom:1px solid #f5f5f5;{}">{}</td></tr>"#,
+        esc(label),
+        style,
+        esc(value)
+    )
+}
+
+/// 隐藏右键菜单
+pub fn hide() {
+    if let Ok(d) = doc() {
+        remove_by_id(&d, MENU_ID);
+    }
+}
+
+/// 显示右键菜单（"验证" / "属性"），全部由 Rust 构建
+pub fn show(seal_json: &str, client_x: f64, client_y: f64) -> Result<(), JsValue> {
+    let d = doc()?;
+    remove_by_id(&d, MENU_ID);
+    MENU_KEEP.with(|k| k.borrow_mut().clear());
+
+    let (vw, vh) = viewport();
+    let menu_w = 120.0;
+    let menu_h = 84.0;
+    let left = client_x.min(vw - menu_w - 8.0).max(8.0);
+    let top = client_y.min(vh - menu_h - 8.0).max(8.0);
+
+    let body = d.body().ok_or_else(|| JsValue::from_str("无 body"))?;
+    let root = d.create_element("div")?;
+    root.set_id(MENU_ID);
+    root.set_attribute("style", "position:fixed;inset:0;z-index:100000;")?;
+    root.set_inner_html(&format!(
+        r#"<div style="position:absolute;left:{left}px;top:{top}px;min-width:120px;background:#fff;border:1px solid #e8e8e8;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.12);overflow:hidden;font-family:{font};font-size:14px;color:#262626;">
+  <div id="__seal_menu_verify" style="padding:10px 18px;cursor:pointer;">验证</div>
+  <div style="height:1px;background:#f0f0f0;"></div>
+  <div id="__seal_menu_prop" style="padding:10px 18px;cursor:pointer;">属性</div>
+</div>"#,
+        left = left,
+        top = top,
+        font = FONT
+    ));
+    body.append_child(&root)?;
+    let root_el: Element = root.clone();
+
+    // 点击空白关闭
+    {
+        let root_for_cb = root_el.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if let Some(parent) = root_for_cb.parent_node() {
+                let _ = parent.remove_child(&root_for_cb);
+            }
+        });
+        root_el
+            .unchecked_ref::<web_sys::EventTarget>()
+            .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+        MENU_KEEP.with(|k| k.borrow_mut().push(cb));
+    }
+
+    // 验证
+    if let Some(btn) = d.get_element_by_id("__seal_menu_verify") {
+        let json = seal_json.to_string();
+        let root = root_el.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if let Some(parent) = root.parent_node() {
+                let _ = parent.remove_child(&root);
+            }
+            let _ = show_verify(&json);
+        });
+        btn.unchecked_ref::<web_sys::EventTarget>()
+            .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+        MENU_KEEP.with(|k| k.borrow_mut().push(cb));
+    }
+
+    // 属性
+    if let Some(btn) = d.get_element_by_id("__seal_menu_prop") {
+        let json = seal_json.to_string();
+        let root = root_el.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if let Some(parent) = root.parent_node() {
+                let _ = parent.remove_child(&root);
+            }
+            let _ = show_properties(&json);
+        });
+        btn.unchecked_ref::<web_sys::EventTarget>()
+            .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+        MENU_KEEP.with(|k| k.borrow_mut().push(cb));
+    }
+
+    Ok(())
+}
+
+fn append_modal(d: &Document, id: &str, width: f64, html: &str) -> Result<Element, JsValue> {
+    let body = d.body().ok_or_else(|| JsValue::from_str("无 body"))?;
+    let root = d.create_element("div")?;
+    root.set_id(id);
+    root.set_attribute(
+        "style",
+        "position:fixed;inset:0;background:rgba(0,0,0,.28);z-index:100001;display:flex;align-items:center;justify-content:center;",
+    )?;
+    root.set_inner_html(html);
+    body.append_child(&root)?;
+    // 宽度通过内层控制，这里仅占位参数
+    let _ = width;
+    Ok(root)
+}
+
+fn bind_close(d: &Document, root: &Element, ids: &[&str]) -> Result<(), JsValue> {
+    let root = root.clone();
+    let cb = Closure::<dyn FnMut()>::new(move || {
+        if let Some(parent) = root.parent_node() {
+            let _ = parent.remove_child(&root);
+        }
+    });
+    for id in ids {
+        if let Some(el) = d.get_element_by_id(id) {
+            el.unchecked_ref::<web_sys::EventTarget>()
+                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+        }
+    }
+    DIALOG_KEEP.with(|k| k.borrow_mut().push(cb));
+    Ok(())
+}
+
+fn show_verify(seal_json: &str) -> Result<(), JsValue> {
+    let d = doc()?;
+    remove_by_id(&d, VERIFY_ID);
+    DIALOG_KEEP.with(|k| k.borrow_mut().clear());
+
+    let v: serde_json::Value = serde_json::from_str(seal_json).unwrap_or(serde_json::Value::Null);
+    let info = v.get("seal_info").cloned().unwrap_or(serde_json::Value::Null);
+    let s = |k: &str| info.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let signed = v.get("signed").and_then(|x| x.as_bool()).unwrap_or(false);
+    let page_index = v.get("page_index").and_then(|x| x.as_u64()).unwrap_or(0);
+    let x = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let y = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let w = v.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let h = v.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0);
+
+    let (bg, bd, ico_bg, ico, text) = if signed {
+        ("#f6ffed", "#b7eb8f", "#52c41a", "✓", "该电子签章验证通过，签名有效。")
+    } else {
+        ("#fffbe6", "#ffe58f", "#faad14", "!", "该签章为文档中的签名域，尚未签署或签名信息不可验证。")
+    };
+
+    let mut rows = String::new();
+    rows.push_str(&row("签章名称", &nonempty(&s("sealName"), "未命名")));
+    rows.push_str(&row("签章时间", &fmt_time(&s("signTime"))));
+    rows.push_str(&row("签名方法", &nonempty(&s("signMethod"), "-")));
+    rows.push_str(&row("签章人", &nonempty(&s("signerName"), "-")));
+    rows.push_str(&row("所在页面", &format!("第 {} 页", page_index + 1)));
+    rows.push_str(&row("位置", &format!("({}, {})", x.round(), y.round())));
+    rows.push_str(&row("大小", &format!("{} × {} pt", w.round(), h.round())));
+    rows.push_str(&row("签名状态", if signed { "已签署" } else { "未签署" }));
+    if !s("signCertSn").is_empty() {
+        rows.push_str(&row("证书序列号", &s("signCertSn")));
+    }
+    if !s("certStartTime").is_empty() {
+        rows.push_str(&row("证书有效期起", &fmt_time(&s("certStartTime"))));
+    }
+    if !s("certEndTime").is_empty() {
+        rows.push_str(&row("证书有效期止", &fmt_time(&s("certEndTime"))));
+    }
+    if !s("sealStartTime").is_empty() {
+        rows.push_str(&row("签章有效期起", &fmt_time(&s("sealStartTime"))));
+    }
+    if !s("sealEndTime").is_empty() {
+        rows.push_str(&row("签章有效期止", &fmt_time(&s("sealEndTime"))));
+    }
+    if !s("certIssuer").is_empty() {
+        rows.push_str(&row("颁发者", &s("certIssuer")));
+    }
+    if !s("certAlgorithm").is_empty() {
+        rows.push_str(&row("算法标识", &s("certAlgorithm")));
+    }
+
+    let html = format!(
+        r#"<div style="width:520px;max-height:82vh;overflow:auto;background:#fff;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.18);padding:18px 20px;box-sizing:border-box;font-family:{font};font-size:13px;color:#262626;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+    <span style="font-size:15px;font-weight:500;">签章验证结果</span>
+    <span id="__seal_verify_close" style="cursor:pointer;color:#999;font-size:18px;line-height:1;padding:0 2px;">×</span>
+  </div>
+  <div style="display:flex;gap:12px;align-items:center;padding:12px;border-radius:6px;background:{bg};border:1px solid {bd};margin-bottom:14px;">
+    <div style="width:24px;height:24px;border-radius:50%;background:{ico_bg};color:#fff;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0;">{ico}</div>
+    <div style="font-size:14px;font-weight:500;">{text}</div>
+  </div>
+  <div>{rows}</div>
+  <div style="text-align:right;margin-top:14px;"><button id="__seal_verify_ok" style="padding:6px 20px;border:1px solid #d9d9d9;background:#fff;border-radius:4px;cursor:pointer;font-size:13px;">关闭</button></div>
+</div>"#,
+        font = FONT, bg = bg, bd = bd, ico_bg = ico_bg, ico = ico, text = esc(text), rows = rows
+    );
+
+    let root = append_modal(&d, VERIFY_ID, 520.0, &html)?;
+    bind_close(&d, &root, &["__seal_verify_close", "__seal_verify_ok"])?;
+    Ok(())
+}
+
+fn show_properties(seal_json: &str) -> Result<(), JsValue> {
+    let d = doc()?;
+    remove_by_id(&d, PROP_ID);
+    DIALOG_KEEP.with(|k| k.borrow_mut().clear());
+
+    let v: serde_json::Value = serde_json::from_str(seal_json).unwrap_or(serde_json::Value::Null);
+    let info = v.get("seal_info").cloned().unwrap_or(serde_json::Value::Null);
+    let s = |k: &str| info.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let n = |k: &str| info.get(k).and_then(|x| x.as_f64());
+    let signed = v.get("signed").and_then(|x| x.as_bool()).unwrap_or(false);
+    let page_index = v.get("page_index").and_then(|x| x.as_u64()).unwrap_or(0);
+    let x = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let y = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let w = v.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let h = v.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0);
+
+    let seal_type = match info.get("sealType").and_then(|x| x.as_i64()) {
+        Some(0) => "印章注释".to_string(),
+        Some(1) => "数字签名域".to_string(),
+        Some(t) => format!("类型 {}", t),
+        None => "-".to_string(),
+    };
+    let cert_data = {
+        let cd = s("certData");
+        if cd.chars().count() > 120 {
+            format!("{}...", cd.chars().take(120).collect::<String>())
+        } else if cd.is_empty() {
+            "-".to_string()
+        } else {
+            cd
+        }
+    };
+
+    let mut rows = String::new();
+    rows.push_str(&prop_row("签章名称", &nonempty(&s("sealName"), "未命名"), false));
+    rows.push_str(&prop_row("签章编号", &nonempty(&s("sealId"), "-"), false));
+    rows.push_str(&prop_row("签章类型", &seal_type, false));
+    rows.push_str(&prop_row("所在页面", &format!("第 {} 页", page_index + 1), false));
+    rows.push_str(&prop_row("签名方法", &nonempty(&s("signMethod"), "-"), false));
+    rows.push_str(&prop_row("签章时间", &fmt_time(&s("signTime")), false));
+    rows.push_str(&prop_row("签章人", &nonempty(&s("signerName"), "-"), false));
+    rows.push_str(&prop_row("签章证书序列号", &nonempty(&s("signCertSn"), "-"), true));
+    rows.push_str(&prop_row("签章证书颁发者", &nonempty(&s("certIssuer"), "-"), true));
+    rows.push_str(&prop_row("签章证书 DN", &nonempty(&s("certSubject"), "-"), true));
+    rows.push_str(&prop_row("签章证书起始时间", &fmt_time(&s("certStartTime")), false));
+    rows.push_str(&prop_row("签章证书终止时间", &fmt_time(&s("certEndTime")), false));
+    rows.push_str(&prop_row("签章证书算法标识", &nonempty(&s("certAlgorithm"), "-"), false));
+    rows.push_str(&prop_row("签章证书数据", &cert_data, true));
+    rows.push_str(&prop_row("位置 (pt)", &format!("({}, {})", x.round(), y.round()), false));
+    rows.push_str(&prop_row("尺寸 (pt)", &format!("{} × {}", w.round(), h.round()), false));
+    let physical = format!(
+        "{} × {}",
+        n("width").map(|v| v.round().to_string()).unwrap_or_else(|| "-".to_string()),
+        n("height").map(|v| v.round().to_string()).unwrap_or_else(|| "-".to_string())
+    );
+    rows.push_str(&prop_row("物理尺寸 (mm)", &physical, false));
+    rows.push_str(&prop_row("签名状态", if signed { "已签署" } else { "未签署" }, false));
+    rows.push_str(&prop_row("来源", &nonempty(&s("origin"), "PDF 文档"), false));
+
+    let html = format!(
+        r#"<div style="width:560px;max-height:82vh;overflow:auto;background:#fff;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.18);padding:18px 20px;box-sizing:border-box;font-family:{font};font-size:13px;color:#262626;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+    <span style="font-size:15px;font-weight:500;">电子签章信息</span>
+    <span id="__seal_prop_close" style="cursor:pointer;color:#999;font-size:18px;line-height:1;padding:0 2px;">×</span>
+  </div>
+  <table style="width:100%;font-size:13px;border-collapse:collapse;">{rows}</table>
+  <div style="text-align:right;margin-top:14px;"><button id="__seal_prop_ok" style="padding:6px 20px;border:1px solid #d9d9d9;background:#fff;border-radius:4px;cursor:pointer;font-size:13px;">关闭</button></div>
+</div>"#,
+        font = FONT, rows = rows
+    );
+
+    let root = append_modal(&d, PROP_ID, 560.0, &html)?;
+    bind_close(&d, &root, &["__seal_prop_close", "__seal_prop_ok"])?;
+    Ok(())
+}
