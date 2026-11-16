@@ -50,6 +50,7 @@ impl SealEngine {
         c_pages: &str,
         _sign_data: &str,
         seal_info: &SealInfo,
+        page_sizes: &[(f64, f64)],
     ) -> Result<usize, String> {
         if c_pages.starts_with("AUTO_ADD:") {
             return Err("关键字自动落章需先搜索关键字位置".to_string());
@@ -66,15 +67,19 @@ impl SealEngine {
 
         const SEAL_W: f64 = 120.0; // 印章宽度 (PDF 点, 约 42mm)
         const SEAL_H: f64 = 120.0; // 印章高度
-        const PAGE_W: f64 = 595.0;
-        const PAGE_H: f64 = 842.0;
+
+        // 使用该页实际尺寸（横向页为 841.9×595.3，不能写死 595×842）
+        let (page_w, page_h) = page_sizes
+            .get(page as usize)
+            .copied()
+            .unwrap_or((595.0, 842.0));
 
         // 传进来的 x_raw/y_raw 是鼠标点击点，按"点击点 = 印章中心"换算左上角，
         // 并夹在页面内避免印章越界。
-        let center_x = x_raw / 50000.0 * PAGE_W;
-        let center_y = y_raw / 50000.0 * PAGE_H;
-        let x_pt = (center_x - SEAL_W / 2.0).clamp(0.0, (PAGE_W - SEAL_W).max(0.0));
-        let y_pt = (center_y - SEAL_H / 2.0).clamp(0.0, (PAGE_H - SEAL_H).max(0.0));
+        let center_x = x_raw / 50000.0 * page_w;
+        let center_y = y_raw / 50000.0 * page_h;
+        let x_pt = (center_x - SEAL_W / 2.0).clamp(0.0, (page_w - SEAL_W).max(0.0));
+        let y_pt = (center_y - SEAL_H / 2.0).clamp(0.0, (page_h - SEAL_H).max(0.0));
 
         let seal = PlacedSeal {
             id: placed_seals.len(),
@@ -86,6 +91,8 @@ impl SealEngine {
             seal_info: seal_info.clone(),
             signature: None,
             signed: false,
+            byte_range: None,
+            pkcs7: None,
         };
 
         placed_seals.push(seal);

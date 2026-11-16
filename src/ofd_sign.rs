@@ -397,6 +397,8 @@ mod tests {
             },
             signature: None,
             signed: false,
+            byte_range: None,
+            pkcs7: None,
         };
 
         let params = ses::SesParams::default();

@@ -153,6 +153,9 @@ pub struct DocState {
     pub search_show_all: bool,
     /// 逻辑命中总数（search_matches 是矩形列表，可能一个命中对应多个矩形）
     pub search_hit_count: usize,
+    /// 各页物理尺寸 (宽, 高)，单位 pt/px。加载时按原始文档缓存，
+    /// 供命中测试、落章夹取等使用（避免重复解析、并兼容 MediaBox 继承/间接引用）。
+    pub page_sizes: Vec<(f64, f64)>,
 }
 
 impl Default for DocState {
@@ -179,6 +182,7 @@ impl Default for DocState {
             search_current: None,
             search_show_all: false,
             search_hit_count: 0,
+            page_sizes: Vec::new(),
         }
     }
 }
@@ -195,6 +199,12 @@ pub struct PlacedSeal {
     pub seal_info: SealInfo,
     pub signature: Option<Vec<u8>>,   // 签名值
     pub signed: bool,
+    /// 原始签名 ByteRange（4 个整数），仅用于验签，不序列化
+    #[serde(skip)]
+    pub byte_range: Option<Vec<i64>>,
+    /// 原始 PKCS#7 签名数据（/Contents），仅用于验签，不序列化
+    #[serde(skip)]
+    pub pkcs7: Option<Vec<u8>>,
 }
 
 /// 撤销/重做操作记录

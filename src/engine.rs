@@ -72,6 +72,7 @@ impl DocumentEngine {
             search_current: None,
             search_show_all: false,
             search_hit_count: 0,
+            page_sizes: Vec::new(),
         };
 
         Ok(())
@@ -140,6 +141,11 @@ impl DocumentEngine {
 
     /// 获取指定页的宽度（单位: 点 pt / px）
     pub fn get_page_width(&self, page_index: u32) -> f64 {
+        if let Some(&(w, _)) = self.state.page_sizes.get(page_index as usize) {
+            if w > 0.0 {
+                return w;
+            }
+        }
         match self.state.doc_type {
             DocType::Pdf => {
                 if let Ok(pdf) = lopdf::Document::load_mem(&self.state.raw_data) {
@@ -183,6 +189,11 @@ impl DocumentEngine {
 
     /// 获取指定页的高度（单位: 点 pt / px）
     pub fn get_page_height(&self, page_index: u32) -> f64 {
+        if let Some(&(_, h)) = self.state.page_sizes.get(page_index as usize) {
+            if h > 0.0 {
+                return h;
+            }
+        }
         match self.state.doc_type {
             DocType::Pdf => {
                 if let Ok(pdf) = lopdf::Document::load_mem(&self.state.raw_data) {
@@ -415,6 +426,10 @@ impl DocumentEngine {
                 let mut cert_algorithm = None;
                 let mut cert_data = None;
 
+                // 验签所需的原始数据（ByteRange + PKCS#7 原文），不参与序列化
+                let mut byte_range_opt: Option<Vec<i64>> = None;
+                let mut pkcs7_data: Option<Vec<u8>> = None;
+
                 // 解析 /V 签名字典（可能为间接引用, 需通过 pdf 文档解析）
                 let v_dict: Option<&lopdf::Dictionary> = annot_dict.get(b"V").ok().and_then(|v| {
                     resolve_obj(&pdf, v).and_then(|resolved| resolved.as_dict().ok())
@@ -482,6 +497,22 @@ impl DocumentEngine {
                         if signer_name.is_none() { signer_name = cert_info.common_name; }
                         cert_data = cert_info.cert_data;
                     }
+
+                    // 记录 ByteRange 与 PKCS#7 原文，供真实验签使用
+                    if let Ok(br) = v_dict.get(b"ByteRange").and_then(|o| o.as_array()) {
+                        let vals: Vec<i64> = br
+                            .iter()
+                            .map(|x| match x {
+                                lopdf::Object::Integer(i) => *i,
+                                lopdf::Object::Real(f) => *f as i64,
+                                _ => 0,
+                            })
+                            .collect();
+                        if vals.len() >= 4 {
+                            byte_range_opt = Some(vals);
+                        }
+                    }
+                    pkcs7_data = contents_raw.clone();
                 }
 
                 seals.push(PlacedSeal {
@@ -516,6 +547,8 @@ impl DocumentEngine {
                     },
                     signature: None,
                     signed: has_value,
+                    byte_range: byte_range_opt,
+                    pkcs7: pkcs7_data,
                 });
                 seal_idx += 1;
             }
@@ -526,20 +559,63 @@ impl DocumentEngine {
 
     /// 从 lopdf Document 获取指定页面的高度
     fn get_page_size_from_pdf(pdf: &lopdf::Document, page_id: lopdf::ObjectId) -> (f64, f64) {
-        if let Ok(obj) = pdf.get_object(page_id) {
-            if let Ok(dict) = obj.as_dict() {
-                if let Ok(media_box) = dict.get(b"MediaBox").and_then(|o| o.as_array()) {
-                    if media_box.len() >= 4 {
-                        let llx = get_obj_f64(&media_box[0]);
-                        let lly = get_obj_f64(&media_box[1]);
-                        let urx = get_obj_f64(&media_box[2]);
-                        let ury = get_obj_f64(&media_box[3]);
-                        return (urx - llx, ury - lly);
+        // MediaBox 可能写在页对象上，也可能继承自 /Parent 页树节点，且可能是间接引用。
+        let mut cur = Some(page_id);
+        let mut guard = 0;
+        while let Some(id) = cur {
+            guard += 1;
+            if guard > 32 {
+                break;
+            }
+            let dict = match pdf.get_object(id).ok().and_then(|o| o.as_dict().ok()) {
+                Some(d) => d,
+                None => break,
+            };
+            if let Some(mb) = dict.get(b"MediaBox").ok() {
+                if let Some(resolved) = resolve_obj(pdf, mb) {
+                    if let Ok(arr) = resolved.as_array() {
+                        if arr.len() >= 4 {
+                            let llx = get_obj_f64(&arr[0]);
+                            let lly = get_obj_f64(&arr[1]);
+                            let urx = get_obj_f64(&arr[2]);
+                            let ury = get_obj_f64(&arr[3]);
+                            let w = (urx - llx).abs();
+                            let h = (ury - lly).abs();
+                            if w > 0.0 && h > 0.0 {
+                                return (w, h);
+                            }
+                        }
                     }
                 }
             }
+            cur = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
         }
         (595.0, 842.0)
+    }
+
+    /// 从 PDF 原始字节计算每页尺寸（加载时缓存，供命中测试/落章使用）
+    pub fn compute_pdf_page_sizes(data: &[u8]) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        if let Ok(pdf) = lopdf::Document::load_mem(data) {
+            let mut pages: Vec<(u32, lopdf::ObjectId)> = pdf.get_pages().into_iter().collect();
+            pages.sort_by_key(|(n, _)| *n);
+            for (_, id) in pages {
+                out.push(Self::get_page_size_from_pdf(&pdf, id));
+            }
+        }
+        out
+    }
+
+    /// 从 OFD 字节计算每页尺寸（mm → px @72dpi）
+    pub fn compute_ofd_page_sizes(data: &[u8]) -> Vec<(f64, f64)> {
+        match crate::ofd_parser::parse_ofd(data) {
+            Ok(ofd) => ofd
+                .pages
+                .iter()
+                .map(|p| (p.physical_box.w * 2.83464567, p.physical_box.h * 2.83464567))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// 获取所有签章信息 JSON
@@ -606,6 +682,7 @@ impl DocumentEngine {
             "css_y": seal.y * scale_y,
             "css_w": seal.width * scale_x,
             "css_h": seal.height * scale_y,
+            "signed": seal.signed,
             "seal_info": seal.seal_info,
         });
         Some(json.to_string())
@@ -636,6 +713,7 @@ impl DocumentEngine {
                         "css_y": seal.y * scale_y,
                         "css_w": seal.width * scale_x,
                         "css_h": seal.height * scale_y,
+                        "signed": seal.signed,
                         "seal_info": seal.seal_info,
                     })
                     .to_string();
@@ -946,6 +1024,37 @@ impl DocumentEngine {
         self.state.search_current = None;
         self.state.search_show_all = false;
         self.state.search_hit_count = 0;
+    }
+
+    /// 对命中的印章做真实验签（摘要 + RSA 签名 + 证书有效期）。
+    /// 返回 JSON：{available, digest_ok, signature_ok, cert_present, cert_valid_now, error}
+    pub fn verify_seal_at(&self, page: u32, canvas_w: f64, canvas_h: f64, x: f64, y: f64) -> String {
+        let i = match self.compute_seal_hit(page, canvas_w, canvas_h, x, y) {
+            Some((i, _, _)) => i,
+            None => return serde_json::json!({ "available": false }).to_string(),
+        };
+        let seal = &self.state.seals[i];
+        let (br, pkcs7) = match (&seal.byte_range, &seal.pkcs7) {
+            (Some(b), Some(p)) if seal.signed && !b.is_empty() && !p.is_empty() => (b, p),
+            _ => return serde_json::json!({ "available": false }).to_string(),
+        };
+        // ByteRange 偏移基于签名时的原始文件字节；预处理过则必须用 original_data
+        let data: &[u8] = if !self.state.original_data.is_empty() {
+            &self.state.original_data
+        } else {
+            &self.state.raw_data
+        };
+        let out = crate::pdf_verify::verify(data, br, pkcs7);
+        serde_json::json!({
+            "available": true,
+            "digest_ok": out.digest_ok,
+            "signature_ok": out.signature_ok,
+            "cert_present": out.cert_present,
+            "cert_valid_now": out.cert_valid_now,
+            "cert_not_after": out.cert_not_after,
+            "error": out.error,
+        })
+        .to_string()
     }
 
     /// 删除指定注释（印章）

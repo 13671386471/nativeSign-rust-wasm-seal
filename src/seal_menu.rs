@@ -240,11 +240,87 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
     let w = v.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0);
     let h = v.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0);
 
-    let (bg, bd, ico_bg, ico, text) = if signed {
-        ("#f6ffed", "#b7eb8f", "#52c41a", "✓", "该电子签章验证通过，签名有效。")
-    } else {
-        ("#fffbe6", "#ffe58f", "#faad14", "!", "该签章为文档中的签名域，尚未签署或签名信息不可验证。")
-    };
+    // 按实际情况生成提示（目前无信任列表、无密码学验签，故结论为"未知"）：
+    //  - 完整性：已签署 → 签名应用后文档没有修改；未签署 → 无法判断
+    //  - 身份：未签署 → 无签名证书；已签署但无证书信息 → 未获取到证书；有证书 → 不在信任列表
+    // 真实验签结果（由引擎 verify_seal_at 计算后并入上下文）
+    let vr = v.get("verify").cloned().unwrap_or(serde_json::Value::Null);
+    let avail = vr.get("available").and_then(|x| x.as_bool()).unwrap_or(false);
+    let digest_ok = vr.get("digest_ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let sig_ok = vr.get("signature_ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let cert_valid = vr.get("cert_valid_now").and_then(|x| x.as_bool()).unwrap_or(false);
+
+    // (标题, 说明行, 背景, 边框, 图标底色, 图标)
+    let (title, lines, bg, bd, ico_bg, ico): (&str, Vec<String>, &str, &str, &str, &str) =
+        if !signed {
+            (
+                "签章验证结果未知",
+                vec![
+                    "该签章尚未签署，无法判断文档是否被修改。".to_string(),
+                    "签名者身份未知，因为没有签名证书。".to_string(),
+                ],
+                "#fffbe6", "#ffe58f", "#faad14", "?",
+            )
+        } else if avail && digest_ok && sig_ok {
+            if cert_valid {
+                (
+                    "签名有效",
+                    vec![
+                        "签名应用后，该文档没有修改。".to_string(),
+                        "签名者身份有效。".to_string(),
+                    ],
+                    "#f6ffed", "#b7eb8f", "#52c41a", "✓",
+                )
+            } else {
+                // 与 WPS/Foxit 一致：签名本身有效，证书过期作为提示
+                let na = vr
+                    .get("cert_not_after")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let note = if na.is_empty() {
+                    "提示：签名证书不在有效期内。".to_string()
+                } else {
+                    format!("提示：签名证书已于 {} 到期。", na)
+                };
+                (
+                    "签名有效",
+                    vec![
+                        "签名应用后，该文档没有修改。".to_string(),
+                        "签名者身份有效。".to_string(),
+                        note,
+                    ],
+                    "#fffbe6", "#ffe58f", "#faad14", "✓",
+                )
+            }
+        } else if avail && !digest_ok {
+            (
+                "签名无效",
+                vec![
+                    "签名应用后，该文档已被修改。".to_string(),
+                    "签名者身份无法验证。".to_string(),
+                ],
+                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+            )
+        } else if avail && digest_ok && !sig_ok {
+            (
+                "签名无效",
+                vec![
+                    "签名应用后，该文档没有修改。".to_string(),
+                    "签名验证失败，签名数据可能已被篡改。".to_string(),
+                ],
+                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+            )
+        } else {
+            (
+                "签章验证结果未知",
+                vec![
+                    "无法获取该签章的签名数据。".to_string(),
+                    "签名者身份未知，因为没有可用的签名证书。".to_string(),
+                ],
+                "#fffbe6", "#ffe58f", "#faad14", "?",
+            )
+        };
 
     let mut rows = String::new();
     rows.push_str(&row("签章名称", &nonempty(&s("sealName"), "未命名")));
@@ -277,20 +353,42 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
         rows.push_str(&row("算法标识", &s("certAlgorithm")));
     }
 
+    let lines_html: String = lines
+        .iter()
+        .map(|l| {
+            format!(
+                r#"<div style="font-size:13px;color:#595959;line-height:1.9;margin-top:6px;">- {}</div>"#,
+                esc(l)
+            )
+        })
+        .collect();
+
     let html = format!(
         r#"<div style="width:520px;max-height:82vh;overflow:auto;background:#fff;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.18);padding:18px 20px;box-sizing:border-box;font-family:{font};font-size:13px;color:#262626;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
     <span style="font-size:15px;font-weight:500;">签章验证结果</span>
     <span id="__seal_verify_close" style="cursor:pointer;color:#999;font-size:18px;line-height:1;padding:0 2px;">×</span>
   </div>
-  <div style="display:flex;gap:12px;align-items:center;padding:12px;border-radius:6px;background:{bg};border:1px solid {bd};margin-bottom:14px;">
-    <div style="width:24px;height:24px;border-radius:50%;background:{ico_bg};color:#fff;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0;">{ico}</div>
-    <div style="font-size:14px;font-weight:500;">{text}</div>
+  <div style="padding:12px 14px;border-radius:6px;background:{bg};border:1px solid {bd};margin-bottom:14px;">
+    <div style="display:flex;gap:10px;align-items:flex-start;">
+      <div style="width:22px;height:22px;border-radius:50%;background:{ico_bg};color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0;margin-top:1px;">{ico}</div>
+      <div>
+        <div style="font-size:15px;font-weight:500;margin-bottom:8px;">{title}</div>
+        {lines_html}
+      </div>
+    </div>
   </div>
   <div>{rows}</div>
   <div style="text-align:right;margin-top:14px;"><button id="__seal_verify_ok" style="padding:6px 20px;border:1px solid #d9d9d9;background:#fff;border-radius:4px;cursor:pointer;font-size:13px;">关闭</button></div>
 </div>"#,
-        font = FONT, bg = bg, bd = bd, ico_bg = ico_bg, ico = ico, text = esc(text), rows = rows
+        font = FONT,
+        bg = bg,
+        bd = bd,
+        ico_bg = ico_bg,
+        ico = ico,
+        title = esc(title),
+        lines_html = lines_html,
+        rows = rows
     );
 
     let root = append_modal(&d, VERIFY_ID, 520.0, &html)?;

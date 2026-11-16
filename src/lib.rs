@@ -43,6 +43,7 @@ mod font_provider;
 mod font_embed;
 mod search_ui;
 mod seal_menu;
+mod pdf_verify;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -191,11 +192,20 @@ pub async fn load_file(file_data: Vec<u8>, file_name: &str) -> Result<String, Js
             Vec::new()
         };
 
+        // 页面尺寸从原始字节计算并缓存：横向页/继承 MediaBox 时，
+        // 预处理后的字节可能读不到 MediaBox，导致命中测试按 595×842 兜底而失效。
+        let page_sizes = if is_pdf {
+            engine::DocumentEngine::compute_pdf_page_sizes(&file_data)
+        } else {
+            engine::DocumentEngine::compute_ofd_page_sizes(&file_data)
+        };
+
         // 第三步：加载文件
         engine.doc.load_file(processed, file_name)
             .map(|_| "1".to_string())
             .map_err(|e| JsValue::from_str(&e))?;
         engine.doc.state.original_data = original_for_search;
+        engine.doc.state.page_sizes = page_sizes;
 
         // 第四步：恢复已有签章统计（覆盖预处理文件上的空结果）
         if !existing_seals.is_empty() {
@@ -421,7 +431,15 @@ pub fn show_seal_context_menu(
     refresh_render();
     match hit {
         Some(json) => {
-            let _ = seal_menu::show(&json, client_x, client_y);
+            // 命中后立即做真实验签，把结果并入菜单上下文
+            let mut ctx: serde_json::Value =
+                serde_json::from_str(&json).unwrap_or_else(|_| serde_json::json!({}));
+            if !ctx.is_object() {
+                ctx = serde_json::json!({});
+            }
+            let vr = with_engine(|e| e.doc.verify_seal_at(page as u32, canvas_w, canvas_h, x, y));
+            ctx["verify"] = serde_json::from_str(&vr).unwrap_or(serde_json::Value::Null);
+            let _ = seal_menu::show(&ctx.to_string(), client_x, client_y);
             true
         }
         None => {
@@ -474,8 +492,9 @@ pub async fn add_seal(c_pages: &str, _reserved: &str, _mode: &str) -> i32 {
     let result = with_engine(|engine| {
         if let Some(seal_info) = &engine.current_seal_info {
             let sign_data = seal_info.sign_data.as_deref().unwrap_or("");
+            let page_sizes = engine.doc.state.page_sizes.clone();
             let mut seals = std::mem::take(&mut engine.doc.state.seals);
-            let result = seal::SealEngine::add_seal(&mut seals, c_pages, sign_data, seal_info);
+            let result = seal::SealEngine::add_seal(&mut seals, c_pages, sign_data, seal_info, &page_sizes);
             engine.doc.state.seals = seals;
 
             match result {
