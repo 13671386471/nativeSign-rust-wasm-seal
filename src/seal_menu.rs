@@ -249,6 +249,17 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
     let digest_ok = vr.get("digest_ok").and_then(|x| x.as_bool()).unwrap_or(false);
     let sig_ok = vr.get("signature_ok").and_then(|x| x.as_bool()).unwrap_or(false);
     let cert_valid = vr.get("cert_valid_now").and_then(|x| x.as_bool()).unwrap_or(false);
+    // 只有"真的算了摘要/验了签名"才允许下"已修改/签名无效"的结论
+    let digest_checked = vr.get("digest_checked").and_then(|x| x.as_bool()).unwrap_or(false);
+    let sig_checked = vr.get("signature_checked").and_then(|x| x.as_bool()).unwrap_or(false);
+
+    let ts = vr.get("trust_status").and_then(|x| x.as_str()).unwrap_or("");
+    let (trusted, trust_line): (bool, &str) = match ts {
+        "trusted_chain" => (true, "签名者身份有效（证书链可信）。"),
+        "trusted_pinned" => (true, "签名者身份有效（证书已信任）。"),
+        "untrusted" => (false, "签名者身份未通过校验（证书链无效）。"),
+        _ => (false, "签名者身份未知（证书链未受信，未配置对应根证书）。"),
+    };
 
     // (标题, 说明行, 背景, 边框, 图标底色, 图标)
     let (title, lines, bg, bd, ico_bg, ico): (&str, Vec<String>, &str, &str, &str, &str) =
@@ -261,62 +272,70 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
                 ],
                 "#fffbe6", "#ffe58f", "#faad14", "?",
             )
-        } else if avail && digest_ok && sig_ok {
-            if cert_valid {
-                (
-                    "签名有效",
-                    vec![
-                        "签名应用后，该文档没有修改。".to_string(),
-                        "签名者身份有效。".to_string(),
-                    ],
-                    "#f6ffed", "#b7eb8f", "#52c41a", "✓",
-                )
-            } else {
-                // 与 WPS/Foxit 一致：签名本身有效，证书过期作为提示
+        } else if sig_checked && !sig_ok {
+            (
+                "签名无效",
+                vec![
+                    "签名验证失败，签名数据可能已被篡改。".to_string(),
+                    trust_line.to_string(),
+                ],
+                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+            )
+        } else if digest_checked && !digest_ok {
+            (
+                "签名无效",
+                vec![
+                    "签名应用后，该文档已被修改。".to_string(),
+                    trust_line.to_string(),
+                ],
+                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+            )
+        } else if digest_checked && digest_ok {
+            let mut lines = vec![
+                "签名应用后，该文档没有修改。".to_string(),
+                trust_line.to_string(),
+            ];
+            if !cert_valid {
                 let na = vr
                     .get("cert_not_after")
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
-                let note = if na.is_empty() {
+                lines.push(if na.is_empty() {
                     "提示：签名证书不在有效期内。".to_string()
                 } else {
                     format!("提示：签名证书已于 {} 到期。", na)
-                };
-                (
-                    "签名有效",
-                    vec![
-                        "签名应用后，该文档没有修改。".to_string(),
-                        "签名者身份有效。".to_string(),
-                        note,
-                    ],
-                    "#fffbe6", "#ffe58f", "#faad14", "✓",
-                )
+                });
             }
-        } else if avail && !digest_ok {
+            let full_valid = sig_checked && sig_ok;
+            let colors = if full_valid && trusted && cert_valid {
+                ("#f6ffed", "#b7eb8f", "#52c41a")
+            } else {
+                ("#fffbe6", "#ffe58f", "#faad14")
+            };
             (
-                "签名无效",
-                vec![
-                    "签名应用后，该文档已被修改。".to_string(),
-                    "签名者身份无法验证。".to_string(),
-                ],
-                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+                if full_valid { "签名有效" } else { "签章验证结果未知" },
+                lines,
+                colors.0,
+                colors.1,
+                colors.2,
+                if full_valid { "✓" } else { "?" },
             )
-        } else if avail && digest_ok && !sig_ok {
+        } else if !avail {
             (
-                "签名无效",
+                "签章验证结果未知",
                 vec![
-                    "签名应用后，该文档没有修改。".to_string(),
-                    "签名验证失败，签名数据可能已被篡改。".to_string(),
+                    "无法获取该签章的签名数据。".to_string(),
+                    trust_line.to_string(),
                 ],
-                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+                "#fffbe6", "#ffe58f", "#faad14", "?",
             )
         } else {
             (
                 "签章验证结果未知",
                 vec![
-                    "无法获取该签章的签名数据。".to_string(),
-                    "签名者身份未知，因为没有可用的签名证书。".to_string(),
+                    "无法验证文档是否被修改（暂不支持该签名格式/算法）。".to_string(),
+                    trust_line.to_string(),
                 ],
                 "#fffbe6", "#ffe58f", "#faad14", "?",
             )

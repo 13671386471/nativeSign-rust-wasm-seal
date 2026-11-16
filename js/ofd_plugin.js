@@ -217,6 +217,21 @@ function createOFDPlugin(wasmModule) {
     return mod.hide_seal_context_menu();
   }
 
+  /** 添加信任锚（Base64 DER 或 PEM；支持 CA 根或指定叶子证书） */
+  function AddTrustAnchor(b64OrPem) {
+    return mod.add_trust_anchor(b64OrPem);
+  }
+
+  /** 清空信任锚 */
+  function ClearTrustAnchors() {
+    return mod.clear_trust_anchors();
+  }
+
+  /** 列出信任锚（JSON） */
+  function ListTrustAnchors() {
+    return mod.list_trust_anchors();
+  }
+
   async function GetNextNote(nodeType, index, param) {
     return mod.get_next_note(nodeType, index, param);
   }
@@ -487,6 +502,9 @@ function createOFDPlugin(wasmModule) {
     ClearSealSelection,
     ShowSealContextMenu,
     HideSealContextMenu,
+    AddTrustAnchor,
+    ClearTrustAnchors,
+    ListTrustAnchors,
     GetNextNote,
     DeleteNote,
 

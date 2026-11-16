@@ -44,6 +44,7 @@ mod font_embed;
 mod search_ui;
 mod seal_menu;
 mod pdf_verify;
+mod trust;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -453,6 +454,24 @@ pub fn show_seal_context_menu(
 #[wasm_bindgen]
 pub fn hide_seal_context_menu() {
     seal_menu::hide();
+}
+
+/// 添加信任锚（Base64 DER 或 PEM），支持 CA 根或指定叶子证书
+#[wasm_bindgen]
+pub fn add_trust_anchor(base64_or_pem: &str) -> bool {
+    trust::add_base64(base64_or_pem)
+}
+
+/// 清空运行时信任锚（编译期内置的也会被清掉）
+#[wasm_bindgen]
+pub fn clear_trust_anchors() {
+    trust::clear();
+}
+
+/// 列出当前信任锚（JSON）
+#[wasm_bindgen]
+pub fn list_trust_anchors() -> String {
+    trust::list_json()
 }
 
 /// 获取下一页注释节点

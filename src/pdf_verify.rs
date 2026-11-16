@@ -19,6 +19,7 @@ const OID_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
 const OID_MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
 const OID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_SM3: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x11];
 
 #[derive(Default)]
 pub struct VerifyOutcome {
@@ -28,6 +29,16 @@ pub struct VerifyOutcome {
     pub cert_valid_now: bool,
     /// 证书到期时间（YYYY/MM/DD HH:MM:SS，UTC）
     pub cert_not_after: Option<String>,
+    /// 信任状态：trusted_chain / trusted_pinned / untrusted / incomplete / ""
+    pub trust_status: String,
+    /// 证书链路径（CN 列表）
+    pub trust_path: Vec<String>,
+    /// 是否实际完成了摘要校验（算法不支持时为 false，不能据此判"已修改"）
+    pub digest_checked: bool,
+    /// 是否实际完成了签名校验（SM2/ECDSA 暂不支持）
+    pub signature_checked: bool,
+    /// 签名容器格式：cms / gm
+    pub format: String,
     pub error: Option<String>,
 }
 
@@ -42,13 +53,13 @@ fn fmt_stamp(v: i64) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct Tlv<'a> {
-    tag: u8,
-    content: &'a [u8],
+pub(crate) struct Tlv<'a> {
+    pub tag: u8,
+    pub content: &'a [u8],
 }
 
 /// 读取一个 TLV（支持 BER 不定长）
-fn read_tlv(buf: &[u8], off: usize) -> Option<(Tlv<'_>, usize)> {
+pub(crate) fn read_tlv(buf: &[u8], off: usize) -> Option<(Tlv<'_>, usize)> {
     if off + 2 > buf.len() {
         return None;
     }
@@ -97,7 +108,7 @@ fn read_tlv(buf: &[u8], off: usize) -> Option<(Tlv<'_>, usize)> {
     }
 }
 
-fn children(content: &[u8]) -> Vec<Tlv<'_>> {
+pub(crate) fn children(content: &[u8]) -> Vec<Tlv<'_>> {
     let mut out = Vec::new();
     let mut off = 0;
     while off < content.len() {
@@ -113,7 +124,7 @@ fn children(content: &[u8]) -> Vec<Tlv<'_>> {
 }
 
 /// 重新编码为 DER（长度用确定长，标签可覆盖）
-fn to_der(t: &Tlv, tag_override: Option<u8>) -> Vec<u8> {
+pub(crate) fn to_der(t: &Tlv, tag_override: Option<u8>) -> Vec<u8> {
     let mut out = vec![tag_override.unwrap_or(t.tag)];
     let len = t.content.len();
     if len < 0x80 {
@@ -133,7 +144,7 @@ fn to_der(t: &Tlv, tag_override: Option<u8>) -> Vec<u8> {
     out
 }
 
-fn oid_of<'a>(t: &Tlv<'a>) -> &'a [u8] {
+pub(crate) fn oid_of<'a>(t: &Tlv<'a>) -> &'a [u8] {
     if t.tag == 0x06 { t.content } else { &[] }
 }
 
@@ -146,6 +157,8 @@ fn hash(oid: &[u8], data: &[u8]) -> Option<Vec<u8>> {
         let mut h = Sha256::new();
         h.update(data);
         Some(h.finalize().to_vec())
+    } else if oid == OID_SM3 {
+        Some(crate::crypto::sm3_hash(data))
     } else {
         None
     }
@@ -292,7 +305,7 @@ fn find_cert(certs: Option<Tlv>, serial: &[u8]) -> Option<(Vec<u8>, i64, i64)> {
     None
 }
 
-fn verify_rsa(spki: &[u8], msg: &[u8], sig: &[u8], digest_oid: &[u8]) -> bool {
+pub(crate) fn verify_rsa(spki: &[u8], msg: &[u8], sig: &[u8], digest_oid: &[u8]) -> bool {
     let key = match rsa::RsaPublicKey::from_public_key_der(spki) {
         Ok(k) => k,
         Err(_) => return false,
@@ -312,35 +325,30 @@ fn verify_rsa(spki: &[u8], msg: &[u8], sig: &[u8], digest_oid: &[u8]) -> bool {
 
 /// 对一份 PDF 的某个签名做验签
 pub fn verify(pdf: &[u8], byte_range: &[i64], contents: &[u8]) -> VerifyOutcome {
-    let mut out = VerifyOutcome::default();
-
     let content = match extract_content(pdf, byte_range) {
         Some(c) => c,
         None => {
+            let mut out = VerifyOutcome::default();
             out.error = Some("ByteRange 无效".to_string());
             return out;
         }
     };
-
-    let ci = match read_tlv(contents, 0) {
-        Some((t, _)) => t,
-        None => {
-            out.error = Some("签名数据解析失败".to_string());
-            return out;
-        }
-    };
-    let ci_ch = children(ci.content);
-    if ci_ch.is_empty() || oid_of(&ci_ch[0]) != OID_SIGNED_DATA {
-        out.error = Some("不是 PKCS#7 SignedData".to_string());
+    // 先按标准 CMS 解析；失败则回退到国密自定义容器
+    if let Some(out) = verify_standard(&content, contents) {
         return out;
     }
-    let sd = match ci_ch.iter().find(|t| t.tag == 0xA0).and_then(|t| children(t.content).into_iter().next()) {
-        Some(v) => v,
-        None => {
-            out.error = Some("缺少 SignedData".to_string());
-            return out;
-        }
-    };
+    verify_gm(&content, contents)
+}
+
+fn verify_standard(content: &[u8], contents: &[u8]) -> Option<VerifyOutcome> {
+    let mut out = VerifyOutcome::default();
+
+    let ci = read_tlv(contents, 0)?.0;
+    let ci_ch = children(ci.content);
+    if ci_ch.is_empty() || oid_of(&ci_ch[0]) != OID_SIGNED_DATA {
+        return None;
+    }
+    let sd = ci_ch.iter().find(|t| t.tag == 0xA0).and_then(|t| children(t.content).into_iter().next())?;
     let sds = children(sd.content);
 
     // 封装内容
@@ -364,13 +372,7 @@ pub fn verify(pdf: &[u8], byte_range: &[i64], contents: &[u8]) -> VerifyOutcome 
     // 证书集合与 signerInfos
     let certs = sds.iter().find(|t| t.tag == 0xA0).copied();
     let sis = sds.last().copied();
-    let si = match sis.and_then(|s| children(s.content).into_iter().next()) {
-        Some(v) => v,
-        None => {
-            out.error = Some("缺少 SignerInfo".to_string());
-            return out;
-        }
-    };
+    let si = sis.and_then(|s| children(s.content).into_iter().next())?;
     let sc = children(si.content);
 
     let mut sid_serial: &[u8] = &[];
@@ -402,8 +404,8 @@ pub fn verify(pdf: &[u8], byte_range: &[i64], contents: &[u8]) -> VerifyOutcome 
     let sig_value = sc.get(idx + 1).copied();
 
     // 摘要校验
-    let range_digest = hash(digest_oid, &content);
-    let md_target: Vec<u8> = econtent.clone().unwrap_or_else(|| content.clone());
+    let range_digest = hash(digest_oid, content);
+    let md_target: Vec<u8> = econtent.clone().unwrap_or_else(|| content.to_vec());
     let md_computed = hash(digest_oid, &md_target);
     let md_attr = signed_attrs.and_then(|sa| find_message_digest(&sa));
 
@@ -417,22 +419,100 @@ pub fn verify(pdf: &[u8], byte_range: &[i64], contents: &[u8]) -> VerifyOutcome 
         _ => false,
     };
     out.digest_ok = md_ok && ec_ok;
+    out.digest_checked = hash(digest_oid, b"").is_some();
+    out.format = "cms".to_string();
 
-    // 证书 + RSA 验签
-    if let (Some(sig), Some((spki, nb, na))) = (sig_value, find_cert(certs, sid_serial)) {
+    // 证书袋（叶子 + 中间证书）
+    let bag: Vec<crate::trust::CertInfo> = certs
+        .map(|c| {
+            children(c.content)
+                .into_iter()
+                .filter_map(|t| crate::trust::parse_cert(&to_der(&t, None)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let leaf = bag
+        .iter()
+        .find(|c| norm_int(&c.serial) == norm_int(sid_serial))
+        .cloned();
+
+    // 证书 + RSA 验签 + 信任链
+    if let (Some(sig), Some(leaf)) = (sig_value, leaf) {
         out.cert_present = true;
         let now = now_stamp();
-        out.cert_valid_now = now >= nb && now <= na;
-        out.cert_not_after = Some(fmt_stamp(na));
+        out.cert_valid_now = now >= leaf.not_before && now <= leaf.not_after;
+        out.cert_not_after = Some(fmt_stamp(leaf.not_after));
 
         let msg: Vec<u8> = match signed_attrs {
             Some(sa) => to_der(&sa, Some(0x31)),
             None => md_target.clone(),
         };
-        out.signature_ok = verify_rsa(&spki, &msg, sig.content, digest_oid);
+        // 目前仅支持 RSA 签名校验；SM2/ECDSA 标记为"未校验"
+        let rsa_supported = digest_oid == OID_SHA1 || digest_oid == OID_SHA256;
+        out.signature_checked = rsa_supported;
+        out.signature_ok = rsa_supported && verify_rsa(&leaf.spki_der, &msg, sig.content, digest_oid);
+        if !rsa_supported {
+            out.error = Some("暂不支持该签名算法（SM2/ECDSA）".to_string());
+        }
+
+        let (st, path) = crate::trust::evaluate(&leaf, &bag);
+        out.trust_status = st;
+        out.trust_path = path;
     } else {
         out.error = Some("未找到签名证书".to_string());
     }
 
+    Some(out)
+}
+
+/// 国密自定义签名容器（DJ.GMPkiLite / GM.sm2seal）：
+/// 结构不是标准 CMS，暂只做 SM3 摘要一致性校验 + 证书/信任状态提取，
+/// 不据此断言"签名无效"或"文档已被修改"。
+fn verify_gm(content: &[u8], contents: &[u8]) -> VerifyOutcome {
+    let mut out = VerifyOutcome::default();
+    out.format = "gm".to_string();
+    out.digest_checked = true;
+    let dg = crate::crypto::sm3_hash(content);
+    out.digest_ok = contents.windows(dg.len()).any(|w| w == dg.as_slice());
+    out.signature_checked = false;
+
+    let bag = scan_certs(contents);
+    if let Some(leaf) = bag.iter().find(|c| !c.is_ca).cloned() {
+        out.cert_present = true;
+        let now = now_stamp();
+        out.cert_valid_now = now >= leaf.not_before && now <= leaf.not_after;
+        out.cert_not_after = Some(fmt_stamp(leaf.not_after));
+        let (st, path) = crate::trust::evaluate(&leaf, &bag);
+        out.trust_status = st;
+        out.trust_path = path;
+    }
+
+    out.error = Some(if out.digest_ok {
+        "国密签名格式暂不支持完整验签".to_string()
+    } else {
+        "国密签名摘要不匹配".to_string()
+    });
+    out
+}
+
+/// 在自定义容器里扫描 DER 证书（0x30 0x82 长度前缀）
+fn scan_certs(data: &[u8]) -> Vec<crate::trust::CertInfo> {
+    let mut out: Vec<crate::trust::CertInfo> = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        if data[i] == 0x30 && data[i + 1] == 0x82 {
+            let ln = ((data[i + 2] as usize) << 8) | data[i + 3] as usize;
+            if ln > 200 && ln < 8000 && i + 4 + ln <= data.len() {
+                if let Some(c) = crate::trust::parse_cert(&data[i..i + 4 + ln]) {
+                    if !out.iter().any(|x| x.sha256 == c.sha256) {
+                        out.push(c);
+                    }
+                }
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
     out
 }

@@ -1052,6 +1052,11 @@ impl DocumentEngine {
             "cert_present": out.cert_present,
             "cert_valid_now": out.cert_valid_now,
             "cert_not_after": out.cert_not_after,
+            "trust_status": out.trust_status,
+            "trust_path": out.trust_path,
+            "digest_checked": out.digest_checked,
+            "signature_checked": out.signature_checked,
+            "format": out.format,
             "error": out.error,
         })
         .to_string()
