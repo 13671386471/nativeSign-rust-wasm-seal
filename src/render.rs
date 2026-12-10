@@ -147,7 +147,14 @@ impl RenderEngine {
 
     // ===== 页面模式 =====
 
-    pub fn set_page_mode(&mut self, mode: i32, param: i32) {
+    /// 设置页面模式。
+    ///
+    /// 返回 `true` 表示配置确实发生了变化（调用方据此决定是否需要重新渲染）。
+    /// 【性能关键】原实现无条件重渲染全部页面，而打开文件后前端紧接着会调用
+    /// `SetPageMode(1,100)`，导致同一份文档被完整渲染两遍（PDFium 逐页位图 +
+    /// putImageData），这是"打开比原生引擎慢很多"的主要来源之一。
+    pub fn set_page_mode(&mut self, mode: i32, param: i32) -> bool {
+        let before = (self.config.page_mode, self.config.zoom, self.config.columns);
         match mode {
             1 => {
                 self.config.page_mode = PageMode::Original;
@@ -165,6 +172,8 @@ impl RenderEngine {
             }
             _ => {}
         }
+        let after = (self.config.page_mode, self.config.zoom, self.config.columns);
+        before != after
     }
 
     // ===== 指针事件控制 =====
@@ -288,8 +297,10 @@ impl RenderEngine {
         web_sys::console::log_1(&format!("[render_pdf] PDFium instance obtained").into());
 
         // 只加载一次 PDF
+        // 用 byte_slice 版本：byte_vec 版本会先把整份文档克隆进 WASM 堆
+        // （含数 MB 内嵌字体流时是纯粹的额外开销与 GC 压力）。
         let document = pdfium
-            .load_pdf_from_byte_vec(doc_state.raw_data.clone(), None)
+            .load_pdf_from_byte_slice(&doc_state.raw_data, None)
             .map_err(|e| {
                 web_sys::console::log_1(&format!("[render_pdf] PDF 加载失败: {}", e).into());
                 JsValue::from_str(&format!("PDF 加载失败: {}", e))
@@ -421,26 +432,32 @@ impl RenderEngine {
         let bmp_h = bitmap.height() as u32;
         web_sys::console::log_1(&format!("[render_page] page[{}] bitmap rendered, size={}x{}", page_idx, bmp_w, bmp_h).into());
 
-        // 诊断: 统计非白色像素, 用于确认文字是否真的被渲染 (字体是否生效)
+        // 只转换一次位图字节: 原实现调用两次 as_rgba_bytes()(诊断一次 + 使用一次),
+        // 对整页位图多做了一次完整拷贝, 大页面上开销可观。
         let rgba = bitmap.as_rgba_bytes();
-        let expected = bmp_w as usize * bmp_h as usize * 4;
-        let non_white = rgba
-            .chunks(4)
-            .filter(|px| px.len() == 4 && (px[0] != 255 || px[1] != 255 || px[2] != 255))
-            .count();
-        web_sys::console::log_1(&format!(
-            "[render_page] page[{}] non_white_pixels={} (rgba_len={}, expected={})",
-            page_idx, non_white, rgba.len(), expected
-        ).into());
-        if non_white == 0 {
-            web_sys::console::warn_1(&format!(
-                "[render_page] page[{}] 位图全白! 若文档含文字, 请检查字体提供器是否生效",
-                page_idx
+
+        // 诊断: 统计非白色像素, 用于确认文字是否真的被渲染 (字体是否生效)。
+        // 仅在 debug 断言开启时才做全图遍历, 避免 release 下每页都多扫一遍像素。
+        #[cfg(debug_assertions)]
+        {
+            let expected = bmp_w as usize * bmp_h as usize * 4;
+            let non_white = rgba
+                .chunks_exact(4)
+                .filter(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
+                .count();
+            web_sys::console::log_1(&format!(
+                "[render_page] page[{}] non_white_pixels={} (rgba_len={}, expected={})",
+                page_idx, non_white, rgba.len(), expected
             ).into());
+            if non_white == 0 {
+                web_sys::console::warn_1(&format!(
+                    "[render_page] page[{}] 位图全白! 若文档含文字, 请检查字体提供器是否生效",
+                    page_idx
+                ).into());
+            }
         }
 
         // 转换为 ImageData 并直接绘制到 canvas
-        let rgba = bitmap.as_rgba_bytes();
         let image_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
             wasm_bindgen::Clamped(&rgba),
             bmp_w,

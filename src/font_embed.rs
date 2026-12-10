@@ -12,7 +12,7 @@
 //!   * 简单字体 (WinAnsi): 1 字节 cp1252 → Unicode
 //! 最后 Unicode → NotoSansSC CID (来自预生成的 uni2cid.bin)。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
@@ -70,22 +70,62 @@ fn build_unicode_to_cid() -> HashMap<u32, u32> {
 }
 
 /// 字体字典是否已嵌入 (含 FontFile / FontFile2 / FontFile3, 含后代)
+/// 字体字典是否已嵌入 (含 FontFile / FontFile2 / FontFile3, 含后代)
+///
+/// 需要覆盖 PDF 中几种合法写法, 任一漏判都会让已内嵌字体被误判为"需替换",
+/// 进而触发破坏性的字体替换:
+///   1. 字体自身直接带 FontFile*
+///   2. 简单字体的 FontDescriptor 是**引用** -> 需跟随引用再查 FontFile*
+///   3. Type0 的 DescendantFonts 是引用 -> 后代字典/其描述符带 FontFile*
+///   4. DescendantFonts 或 FontDescriptor 为内联字典
 fn is_font_embedded(doc: &Document, dict: &Dictionary) -> bool {
-    if font_has_fontfile(dict) {
+    if font_has_fontfile(dict) || descriptor_has_fontfile(doc, dict) {
         return true;
     }
     if let Ok(df) = dict.get(b"DescendantFonts".as_ref()) {
         if let Object::Array(arr) = df {
             for d in arr.iter() {
-                if let Object::Reference(rid) = d {
-                    if let Ok(cdf) = doc.get_dictionary(*rid) {
-                        if font_has_fontfile(&cdf) {
+                match d {
+                    Object::Reference(rid) => {
+                        if let Ok(cdf) = doc.get_dictionary(*rid) {
+                            if font_has_fontfile(&cdf) || descriptor_has_fontfile(doc, &cdf) {
+                                return true;
+                            }
+                        }
+                    }
+                    Object::Dictionary(cdf) => {
+                        if font_has_fontfile(cdf) || descriptor_has_fontfile(doc, cdf) {
                             return true;
                         }
                     }
+                    _ => {}
                 }
             }
         }
+    }
+    false
+}
+
+/// 检查字体字典的 FontDescriptor (内联或引用形式) 里是否含 FontFile*。
+///
+/// 注意: 简单字体 (Subtype /TrueType /Type1) 的 FontFile* 一定在 FontDescriptor 里,
+/// 而 FontDescriptor 绝大多数以 `N 0 R` 引用形式出现。只查内联字典会漏判,
+/// 导致这些字体被误替换 —— 这是"已内嵌字体仍被换成 NotoSansSC"的关键原因之一。
+fn descriptor_has_fontfile(doc: &Document, dict: &Dictionary) -> bool {
+    match dict.get(b"FontDescriptor".as_ref()) {
+        Ok(Object::Dictionary(fd)) => font_has_fontfile(fd),
+        Ok(Object::Reference(rid)) => match doc.get_dictionary(*rid) {
+            Ok(fd) => font_has_fontfile(&fd),
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// FontDescriptor 以内联字典形式出现时, 检查其中是否含 FontFile*
+fn inline_descriptor_has_fontfile(dict: &Dictionary) -> bool {
+    if let Ok(Object::Dictionary(fd)) = dict.get(b"FontDescriptor".as_ref()) {
+        return font_has_fontfile(fd);
     }
     false
 }
@@ -100,7 +140,144 @@ fn font_has_fontfile(dict: &Dictionary) -> bool {
     false
 }
 
-/// 判断字体的 DescendantFont 是否为 CIDFontType2 (TrueType outlines)
+/// 校验 FontFile* 是否指向真正非空的字体流(用于排除"键存在但数据为空"的伪内嵌)。
+fn fontfile_stream_ok(doc: &Document, dict: &Dictionary) -> bool {
+    if local_fontfile_stream_ok(doc, dict) {
+        return true;
+    }
+    // 简单字体的 FontFile* 在 FontDescriptor 里(通常是引用), 需跟随引用再校验
+    match dict.get(b"FontDescriptor".as_ref()) {
+        Ok(Object::Dictionary(fd)) => local_fontfile_stream_ok(doc, fd),
+        Ok(Object::Reference(rid)) => match doc.get_dictionary(*rid) {
+            Ok(fd) => local_fontfile_stream_ok(doc, &fd),
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// 只检查当前字典内直接存在的 FontFile* 流是否非空(不跟随 FontDescriptor)。
+fn local_fontfile_stream_ok(doc: &Document, dict: &Dictionary) -> bool {
+    const KEYS: [&[u8]; 3] = [b"FontFile", b"FontFile2", b"FontFile3"];
+    for k in KEYS {
+        match dict.get(k) {
+            Ok(Object::Reference(rid)) => {
+                if let Ok(obj) = doc.get_object(*rid) {
+                    if let Ok(s) = obj.as_stream() {
+                        if !s.content.is_empty() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Ok(Object::Stream(s)) => {
+                if !s.content.is_empty() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// ============================================================
+// 已内嵌字体名清单 — 供 JS 字体提供器做确定性判断
+// ============================================================
+
+/// 去掉子集化前缀 (如 "FAAABD+SimSun" -> "SimSun")，并做小写归一。
+///
+/// PDF 内嵌字体几乎总带 6 位大写字母 + '+' 的子集标记；去掉后可得到规整的字族名。
+fn strip_subset_prefix(name: &str) -> String {
+    if let Some(pos) = name.find('+') {
+        // 只在前缀是 6 位 ASCII 字母时剥离，避免误伤含 '+' 的正常名字
+        if pos == 6 && name[..6].bytes().all(|b| b.is_ascii_alphabetic()) {
+            return name[7..].to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// 收集文档中所有"已内嵌字体"的名字（小写）。
+///
+/// 返回的集合供 JS 侧字体提供器使用：命中该集合的字体请求一律 return null，
+/// 让 PDFium 使用 PDF 内嵌字体原生渲染，从而保住**真实字宽、真实字形、真实字重**。
+///
+/// 每个已内嵌字体产出两个键：原始 BaseFont 名与去掉子集前缀后的名字，
+/// 两者都是小写，便于 JS 端不区分大小写匹配。
+pub fn collect_embedded_font_names(pdf_bytes: &[u8]) -> std::collections::HashSet<String> {
+    let doc = match Document::load_mem(pdf_bytes) {
+        Ok(d) => d,
+        Err(_) => return std::collections::HashSet::new(),
+    };
+    collect_embedded_font_names_from_doc(&doc)
+}
+
+/// 从已解析文档收集"已内嵌字体"名单（`embed_cjk_fonts` 的 Pass 1 走内联版本，
+/// 此处供独立扫描路径复用，保证两处判定口径一致）。
+fn collect_embedded_font_names_from_doc(pdf: &Document) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for (_page_num, page_id) in pdf.get_pages() {
+        for (_res_name, fid) in get_page_font_ids(pdf, page_id) {
+            let fdict = match pdf.get_dictionary(fid) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if !font_is_embedded_and_renderable(pdf, &fdict) {
+                continue;
+            }
+            if let Ok(Object::Name(n)) = fdict.get(b"BaseFont".as_ref()) {
+                let base = String::from_utf8_lossy(n).to_string();
+                if !base.is_empty() {
+                    out.insert(base.to_lowercase());
+                    let stripped = strip_subset_prefix(&base);
+                    if !stripped.is_empty() {
+                        out.insert(stripped.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 【唯一判据】字体是否"已内嵌且可直接渲染"。
+///
+/// 门控（是否允许替换）与名单收集（JS 端是否允许顶替）**必须共用本函数**。
+/// 历史上这两处曾分别调用 `fontfile_stream_ok` 与 `fontfile_stream_ok_expand`，
+/// 导致 Type0 字体（FontFile2 藏在 DescendantFonts 之下）被判为"未内嵌"而遭替换，
+/// 42KB 的文档被撑到 16MB，并带来字形/字重/字宽三重失真。
+pub fn font_is_embedded_and_renderable(doc: &Document, dict: &Dictionary) -> bool {
+    is_font_embedded(doc, dict) && fontfile_stream_ok_expand(doc, dict)
+}
+
+/// 与 `fontfile_stream_ok` 等价，但额外覆盖 Type0 的 DescendantFonts 路径。
+/// （`fontfile_stream_ok` 只查当前字典；收集清单时需要确保后代字体也校验到。）
+fn fontfile_stream_ok_expand(doc: &Document, dict: &Dictionary) -> bool {
+    if fontfile_stream_ok(doc, dict) {
+        return true;
+    }
+    if let Ok(Object::Array(arr)) = dict.get(b"DescendantFonts".as_ref()) {
+        for d in arr.iter() {
+            match d {
+                Object::Reference(rid) => {
+                    if let Ok(cdf) = doc.get_dictionary(*rid) {
+                        if fontfile_stream_ok(doc, &cdf) {
+                            return true;
+                        }
+                    }
+                }
+                Object::Dictionary(cdf) => {
+                    if fontfile_stream_ok(doc, cdf) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}/// 判断字体的 DescendantFont 是否为 CIDFontType2 (TrueType outlines)
 /// Identity-H + CIDFontType2 时, 内容流中的字符码通常是 GID
 fn is_cidfont_type2(doc: &Document, dict: &Dictionary) -> bool {
     get_cidfont_type2_descendant(doc, dict).is_some()
@@ -697,28 +874,464 @@ fn extract_cff_from_opentype(font_data: &[u8]) -> Option<Vec<u8>> {
             if t_off + t_len > font_data.len() {
                 return None;
             }
-            return Some(font_data[t_off..t_off + t_len].to_vec());
+            return Some(font_data[t_off..t_len + t_off].to_vec());
         }
         off += 16;
     }
     None
 }
 
+// ============================================================
+// 字体度量提取 — 供 /W 字宽表与 /FontDescriptor 使用
+// ============================================================
+
+/// 在 OpenType 目录中查找指定表的 (offset, length)。
+/// 返回的是相对整份字体数据的绝对偏移。
+fn otf_table_range(font_data: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
+    if font_data.len() < 12 {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([font_data[4], font_data[5]]) as usize;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if rec + 16 > font_data.len() {
+            return None;
+        }
+        if &font_data[rec..rec + 4] == tag {
+            let off = u32::from_be_bytes([
+                font_data[rec + 8],
+                font_data[rec + 9],
+                font_data[rec + 10],
+                font_data[rec + 11],
+            ]) as usize;
+            let len = u32::from_be_bytes([
+                font_data[rec + 12],
+                font_data[rec + 13],
+                font_data[rec + 14],
+                font_data[rec + 15],
+            ]) as usize;
+            if off + len > font_data.len() {
+                return None;
+            }
+            return Some((off, len));
+        }
+    }
+    None
+}
+
+/// CFF INDEX 解析: 返回各条目在 (整体字体数据) 中的 (起点, 长度)。
+/// `base` 是 CFF 表在整份字体数据中的起始偏移(或 0, 当传入的是裸 CFF)。
+fn cff_read_index(data: &[u8], base: usize, pos: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    if base + pos + 2 > data.len() {
+        return None;
+    }
+    let count = u16::from_be_bytes([data[base + pos], data[base + pos + 1]]) as usize;
+    if count == 0 {
+        return Some((Vec::new(), pos + 2));
+    }
+    let off_size = *data.get(base + pos + 2)? as usize;
+    if !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let offs_start = pos + 3;
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let p = base + offs_start + i * off_size;
+        if p + off_size > data.len() {
+            return None;
+        }
+        let mut v: usize = 0;
+        for k in 0..off_size {
+            v = (v << 8) | data[p + k] as usize;
+        }
+        offsets.push(v);
+    }
+    // INDEX 的偏移是 1-based, 且所有条目共享同一个 data 基准
+    let items_start = offs_start + (count + 1) * off_size - 1;
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let s = items_start + offsets[i];
+        let e = items_start + offsets[i + 1];
+        if base + e > data.len() || e < s {
+            return None;
+        }
+        items.push((s, e - s));
+    }
+    let next = items_start + offsets[count];
+    Some((items, next))
+}
+
+/// 解析 CFF TopDICT, 提取需要定位的字号信息。
+/// 返回 (charset_offset, charstrings_offset)。
+fn cff_topdict_fields(data: &[u8], base: usize) -> Option<(usize, usize)> {
+    let hdr_size = *data.get(base + 2)? as usize;
+    let mut pos = hdr_size;
+    // Name INDEX
+    let (_, next) = cff_read_index(data, base, pos)?;
+    pos = next;
+    // Top DICT INDEX
+    let (topdicts, next) = cff_read_index(data, base, pos)?;
+    pos = next;
+    let _ = pos;
+    let (td_start, td_len) = *topdicts.first()?;
+    let td = data.get(base + td_start..base + td_start + td_len)?;
+
+    let mut charset: Option<usize> = None;
+    let mut charstrings: Option<usize> = None;
+    let mut stack: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < td.len() {
+        let b = td[i];
+        match b {
+            // 运算符
+            0..=21 => {
+                let op: i32 = if b == 12 {
+                    i += 1;
+                    if i >= td.len() {
+                        break;
+                    }
+                    1200 + td[i] as i32
+                } else {
+                    b as i32
+                };
+                if op == 15 {
+                    charset = stack.last().map(|v| *v as usize);
+                } else if op == 17 {
+                    charstrings = stack.last().map(|v| *v as usize);
+                }
+                stack.clear();
+                i += 1;
+            }
+            28 => {
+                if i + 2 >= td.len() {
+                    break;
+                }
+                stack.push(i16::from_be_bytes([td[i + 1], td[i + 2]]) as f64);
+                i += 3;
+            }
+            29 => {
+                if i + 4 >= td.len() {
+                    break;
+                }
+                stack.push(i32::from_be_bytes([td[i + 1], td[i + 2], td[i + 3], td[i + 4]]) as f64);
+                i += 5;
+            }
+            30 => {
+                // 实数字符串, 本用途不需要其值
+                i += 1;
+                while i < td.len() {
+                    let v = td[i];
+                    i += 1;
+                    if v & 0x0F == 0x0F || v >> 4 == 0x0F {
+                        break;
+                    }
+                }
+                stack.clear();
+            }
+            32..=246 => {
+                stack.push((b as i32 - 139) as f64);
+                i += 1;
+            }
+            247..=250 => {
+                if i + 1 >= td.len() {
+                    break;
+                }
+                stack.push(((b as i32 - 247) * 256 + td[i + 1] as i32 + 108) as f64);
+                i += 2;
+            }
+            251..=254 => {
+                if i + 1 >= td.len() {
+                    break;
+                }
+                stack.push((-(b as i32 - 251) * 256 - td[i + 1] as i32 - 108) as f64);
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Some((charset?, charstrings?))
+}
+
+/// 由 CFF charset 建立 CID -> GID 映射。
+///
+/// NotoSansSC 是 CID-keyed CFF, **CID 与 GID 并不相等**(实测 gid=372 之后开始分叉),
+/// 因此必须读 charset 建立映射, 不能直接把 CID 当作 hmtx 下标。
+fn build_cid_to_gid_from_cff(font_data: &[u8]) -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    let (cff_off, cff_len) = match otf_table_range(font_data, b"CFF ") {
+        Some(v) => v,
+        None => return map,
+    };
+    let _ = cff_len;
+    let (charset_rel, _) = match cff_topdict_fields(font_data, cff_off) {
+        Some(v) => v,
+        None => return map,
+    };
+    // 字形数量取自 maxp.numGlyphs
+    let num_glyphs = otf_table_range(font_data, b"maxp")
+        .and_then(|(o, l)| {
+            if l >= 6 {
+                Some(u16::from_be_bytes([font_data[o + 4], font_data[o + 5]]) as usize)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if num_glyphs == 0 {
+        return map;
+    }
+    // charset 偏移: 0=ISOAdobe, 1=Expert, 2=ExpertSubset, 其余为实际偏移
+    if charset_rel <= 2 {
+        // 预定义 charset 时 GID 顺序即对应预定义顺序, 本项目字体不会走这条
+        return map;
+    }
+    let mut pos = cff_off + charset_rel;
+    if pos >= font_data.len() {
+        return map;
+    }
+    let fmt = font_data[pos];
+    pos += 1;
+    map.insert(0, 0); // GID 0 恒为 .notdef / CID 0
+    let mut gid: u32 = 1;
+    match fmt {
+        0 => {
+            while (gid as usize) < num_glyphs {
+                if pos + 2 > font_data.len() {
+                    return map;
+                }
+                let cid = u16::from_be_bytes([font_data[pos], font_data[pos + 1]]) as u32;
+                map.entry(cid).or_insert(gid);
+                pos += 2;
+                gid += 1;
+            }
+        }
+        1 | 2 => {
+            while (gid as usize) < num_glyphs {
+                if pos + 2 > font_data.len() {
+                    return map;
+                }
+                let first = u16::from_be_bytes([font_data[pos], font_data[pos + 1]]) as u32;
+                pos += 2;
+                let n_left = if fmt == 1 {
+                    if pos >= font_data.len() {
+                        return map;
+                    }
+                    let v = font_data[pos] as u32;
+                    pos += 1;
+                    v
+                } else {
+                    if pos + 2 > font_data.len() {
+                        return map;
+                    }
+                    let v = u16::from_be_bytes([font_data[pos], font_data[pos + 1]]) as u32;
+                    pos += 2;
+                    v
+                };
+                for k in 0..=n_left {
+                    if (gid as usize) >= num_glyphs {
+                        break;
+                    }
+                    map.entry(first + k).or_insert(gid);
+                    gid += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    map
+}
+
+/// 读取 hmtx 表中每个 GID 的 advance width (已按 unitsPerEm 归一到 1000)。
+fn read_gid_advance_widths(font_data: &[u8]) -> Vec<u16> {
+    let (ho, hl) = match otf_table_range(font_data, b"hhea") {
+        Some(v) if v.1 >= 36 => v,
+        _ => return Vec::new(),
+    };
+    let _ = hl;
+    let num_hmetrics = u16::from_be_bytes([font_data[ho + 34], font_data[ho + 35]]) as usize;
+    let num_glyphs = otf_table_range(font_data, b"maxp")
+        .and_then(|(o, l)| {
+            if l >= 6 {
+                Some(u16::from_be_bytes([font_data[o + 4], font_data[o + 5]]) as usize)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(num_hmetrics);
+    let units_per_em = otf_table_range(font_data, b"head")
+        .and_then(|(o, l)| {
+            if l >= 20 {
+                Some(u16::from_be_bytes([font_data[o + 18], font_data[o + 19]]) as f64)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1000.0);
+    let (mo, ml) = match otf_table_range(font_data, b"hmtx") {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    if num_hmetrics == 0 {
+        return Vec::new();
+    }
+    let scale = if units_per_em > 0.0 { 1000.0 / units_per_em } else { 1.0 };
+    let mut adv = Vec::with_capacity(num_glyphs);
+    let mut last: u16 = 0;
+    for g in 0..num_glyphs {
+        let w = if g < num_hmetrics {
+            let p = mo + g * 4;
+            if p + 2 > mo + ml {
+                break;
+            }
+            let raw = u16::from_be_bytes([font_data[p], font_data[p + 1]]) as f64;
+            let scaled = (raw * scale).round() as i64;
+            let scaled = scaled.clamp(0, 65535) as u16;
+            last = scaled;
+            scaled
+        } else {
+            // 超出 numberOfHMetrics 的字形沿用最后一个 advance width
+            last
+        };
+        adv.push(w);
+    }
+    adv
+}
+
+/// 构建 PDF /W 字宽数组。
+///
+/// 只收录宽度 ≠ 默认值(DW=1000) 的 CID; 实测 NotoSansSC 中这类 CID 约 669 个,
+/// 聚成约 35 个连续段, 序列化后仅约 3KB, 远小于整份字体。
+/// 格式: `[ cid [w1 w2 ...] cid_start cid_end w ]`
+fn build_cid_width_array(font_data: &[u8], uni2cid: &HashMap<u32, u32>) -> Vec<Object> {
+    let mut result: Vec<Object> = Vec::new();
+    let cid2gid = build_cid_to_gid_from_cff(font_data);
+    if cid2gid.is_empty() {
+        return result;
+    }
+    let adv = read_gid_advance_widths(font_data);
+    if adv.is_empty() {
+        return result;
+    }
+
+    // 收集 cid -> width (仅非默认宽度)
+    let mut widths: Vec<(u32, u16)> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for &cid in uni2cid.values() {
+        if !seen.insert(cid) {
+            continue;
+        }
+        if let Some(&gid) = cid2gid.get(&cid) {
+            if let Some(&w) = adv.get(gid as usize) {
+                if w != 1000 {
+                    widths.push((cid, w));
+                }
+            }
+        }
+    }
+    if widths.is_empty() {
+        return result;
+    }
+    widths.sort_unstable_by_key(|&(c, _)| c);
+
+    // 按连续 CID 合并为段, 段内逐个写宽度 (避免依赖 cid_start..cid_end 的单值语义)
+    let mut i = 0usize;
+    while i < widths.len() {
+        let mut j = i;
+        while j + 1 < widths.len() && widths[j + 1].0 == widths[j].0 + 1 {
+            j += 1;
+        }
+        result.push(Object::Integer(widths[i].0 as i64));
+        let mut arr = Vec::with_capacity(j - i + 1);
+        for k in i..=j {
+            arr.push(Object::Integer(widths[k].1 as i64));
+        }
+        result.push(Object::Array(arr));
+        i = j + 1;
+    }
+    result
+}
+
+/// 从字体 OS/2 表判断是否粗体, 并给出 FontDescriptor 的 Flags 与
+/// FontWeight / StemV。用于在只有一个 Regular 字体文件时, 通过 PDF 属性
+/// 保留"粗体"的视觉语义(PDFium 会按 FontWeight/ForceBold 做合成加粗)。
+struct FontWeightInfo {
+    bold: bool,
+    weight: i64,
+    stem_v: i64,
+    flags: i64,
+}
+
+fn detect_font_weight(font_data: &[u8], base_font_name: &str) -> FontWeightInfo {
+    // 1) 字体名是否显式声明 Bold/Black/Heavy 等
+    let lower = base_font_name.to_lowercase();
+    let name_bold = lower.contains("bold")
+        || lower.contains("black")
+        || lower.contains("heavy")
+        || lower.contains("semibold")
+        || lower.contains("demibold");
+
+    // 2) OS/2.usWeightClass (偏移 4, u16) 与 fsSelection (偏移 62) 的 BOLD 位
+    let mut os2_bold = false;
+    let mut weight: i64 = 400;
+    if let Some((o, l)) = otf_table_range(font_data, b"OS/2") {
+        if l >= 6 {
+            let us = u16::from_be_bytes([font_data[o + 4], font_data[o + 5]]) as i64;
+            if (1..=1000).contains(&us) {
+                weight = us;
+            }
+        }
+        if l >= 64 {
+            let fs = u16::from_be_bytes([font_data[o + 62], font_data[o + 63]]);
+            // bit 5 = BOLD
+            os2_bold = fs & 0x20 != 0;
+        }
+    }
+
+    let bold = name_bold || os2_bold;
+    // 只有一个物理字体文件时, 若目标需要粗体, 用 700 权重 + ForceBold 标记,
+    // 让 PDFium 走合成加粗路径, 而不是静默退化为常规字重。
+    let weight = if bold { 700 } else { weight };
+    // StemV 粗略估计: 常规 ≈ 58~80, 粗体 ≈ 120~160 (仅影响部分渲染器的加粗判断)
+    let stem_v = if bold { 140 } else { 80 };
+    // Flags 采用原先已验证可用的 6 (Serif + Symbolic, 适配 Identity-H 的 CID 字体),
+    // 粗体时额外置位 ForceBold。PDF 规范中 FontDescriptor 的 Flag 是 1-based 编号:
+    //   bit 3 = Symbolic(值 4), bit 4 = Script, bit 19 = ForceBold(值 1<<18)
+    let mut flags: i64 = 6;
+    if bold {
+        flags |= 1 << 18; // ForceBold
+    }
+
+    FontWeightInfo {
+        bold,
+        weight,
+        stem_v,
+        flags,
+    }
+}
+
 /// 构建内嵌字体对象 (Type0 / Identity-H + CIDFontType0 / CIDFontType0C + ToUnicode)
 /// 字体数据只嵌入一次, 返回的 Type0 对象 ID 可被多个页面/字体引用。
+///
+/// `base_font_name`: 被替换的原字体名(如 "FAAACA+SimSun,Bold"), 用于继承字重语义。
 fn build_embedded_font(
     doc: &mut Document,
     font_data: &[u8],
     uni2cid: &HashMap<u32, u32>,
+    base_font_name: &str,
 ) -> ObjectId {
     // CIDFontType0 的 FontFile3 必须是裸 CFF 数据。如果传入的是 OTF 包装,
     // 先提取 CFF 表;提取失败则回退到原始数据(保持对旧调用的兼容性)。
     let cff_data = extract_cff_from_opentype(font_data).unwrap_or_else(|| font_data.to_vec());
+    let weight = detect_font_weight(font_data, base_font_name);
     web_sys::console::log_1(
         &format!(
-            "[font_embed] build_embedded_font: input={} bytes, cff={} bytes",
+            "[font_embed] build_embedded_font: input={} bytes, cff={} bytes, src={}, bold={}",
             font_data.len(),
-            cff_data.len()
+            cff_data.len(),
+            base_font_name,
+            weight.bold
         )
         .into(),
     );
@@ -736,7 +1349,7 @@ fn build_embedded_font(
     let mut desc = Dictionary::new();
     desc.set(b"Type".to_vec(), Object::Name(b"FontDescriptor".to_vec()));
     desc.set(b"FontName".to_vec(), Object::Name(b"NotoSansSC-Regular".to_vec()));
-    desc.set(b"Flags".to_vec(), Object::Integer(6));
+    desc.set(b"Flags".to_vec(), Object::Integer(weight.flags));
     desc.set(
         b"FontBBox".to_vec(),
         Object::Array(vec![
@@ -750,7 +1363,13 @@ fn build_embedded_font(
     desc.set(b"Ascent".to_vec(), Object::Integer(752));
     desc.set(b"Descent".to_vec(), Object::Integer(-271));
     desc.set(b"CapHeight".to_vec(), Object::Integer(737));
-    desc.set(b"StemV".to_vec(), Object::Integer(58));
+    desc.set(b"StemV".to_vec(), Object::Integer(weight.stem_v));
+    desc.set(b"FontWeight".to_vec(), Object::Integer(weight.weight));
+    if weight.bold {
+        // 只有一个物理字体(Regular)时, 通过 ForceBold 让渲染器做合成加粗,
+        // 避免原文的粗体标题退化成常规字重。
+        desc.set(b"ForceBold".to_vec(), Object::Boolean(true));
+    }
     desc.set(b"FontFile3".to_vec(), Object::Reference(fontfile_id));
     let desc_id = doc.add_object(Object::Dictionary(desc));
 
@@ -766,6 +1385,15 @@ fn build_embedded_font(
     cidfont.set(b"CIDSystemInfo".to_vec(), Object::Dictionary(csi));
     cidfont.set(b"FontDescriptor".to_vec(), Object::Reference(desc_id));
     cidfont.set(b"DW".to_vec(), Object::Integer(1000));
+    // /W 字宽表: 修正原实现只设 DW=1000 导致所有字形按 1000 计算的问题
+    // (原文空格/部分标点实际宽 500, 不改会整体变宽、位置右移)。
+    let w_array = build_cid_width_array(font_data, uni2cid);
+    if !w_array.is_empty() {
+        web_sys::console::log_1(
+            &format!("[font_embed] /W 字宽表: {} 个元素", w_array.len()).into(),
+        );
+        cidfont.set(b"W".to_vec(), Object::Array(w_array));
+    }
     let cidfont_id = doc.add_object(Object::Dictionary(cidfont));
 
     // ToUnicode
@@ -889,47 +1517,45 @@ fn remap_string(
     uni2cid: &HashMap<u32, u32>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 2);
+    // 关键: 原实现查不到 CID 时写 unwrap_or(0), 而 CID 0 是 .notdef,
+    // 渲染出来就是豆腐块。改为: 先按 Unicode 查 CID, 查不到时退回原字符码,
+    // 让 PDFium 用字体自身的 .notdef 或兜底逻辑处理, 避免整字变方块。
+    let push_cid = |out: &mut Vec<u8>, unicode: u32, raw_code: u32| {
+        let cid = uni2cid.get(&unicode).copied().unwrap_or(raw_code & 0xFFFF);
+        out.push((cid >> 8) as u8);
+        out.push((cid & 0xFF) as u8);
+    };
     match enc {
         CodeEncoding::Unicode2Byte => {
             let mut i = 0;
             while i + 1 < s.len() {
                 let u = ((s[i] as u32) << 8) | (s[i + 1] as u32);
-                let cid = uni2cid.get(&u).copied().unwrap_or(0);
-                out.push((cid >> 8) as u8);
-                out.push((cid & 0xFF) as u8);
+                push_cid(&mut out, u, u);
                 i += 2;
             }
             if i < s.len() {
                 let u = (s[i] as u32) << 8;
-                let cid = uni2cid.get(&u).copied().unwrap_or(0);
-                out.push((cid >> 8) as u8);
-                out.push((cid & 0xFF) as u8);
+                push_cid(&mut out, u, u);
             }
         }
         CodeEncoding::WinAnsi1Byte => {
             for &b in s {
                 let u = winansi_byte_to_unicode(b);
-                let cid = uni2cid.get(&u).copied().unwrap_or(0);
-                out.push((cid >> 8) as u8);
-                out.push((cid & 0xFF) as u8);
+                push_cid(&mut out, u, b as u32);
             }
         }
         CodeEncoding::IdentityCid => {
             let mut i = 0;
             while i + 1 < s.len() {
                 let code = ((s[i] as u32) << 8) | (s[i + 1] as u32);
-                let u = code_to_unicode.get(&code).copied().unwrap_or(0);
-                let cid = uni2cid.get(&u).copied().unwrap_or(0);
-                out.push((cid >> 8) as u8);
-                out.push((cid & 0xFF) as u8);
+                let u = code_to_unicode.get(&code).copied().unwrap_or(code);
+                push_cid(&mut out, u, code);
                 i += 2;
             }
             if i < s.len() {
                 let code = (s[i] as u32) << 8;
-                let u = code_to_unicode.get(&code).copied().unwrap_or(0);
-                let cid = uni2cid.get(&u).copied().unwrap_or(0);
-                out.push((cid >> 8) as u8);
-                out.push((cid & 0xFF) as u8);
+                let u = code_to_unicode.get(&code).copied().unwrap_or(code);
+                push_cid(&mut out, u, code);
             }
         }
     }
@@ -1048,18 +1674,68 @@ fn install_panic_hook() {
     }));
 }
 
-/// 核心: 把未嵌入/不可渲染的中文字体替换为内嵌的 NotoSansSC
-pub fn embed_cjk_fonts(pdf_bytes: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    install_panic_hook();
-    let uni2cid = build_unicode_to_cid();
-    let mut doc = Document::load_mem(pdf_bytes).map_err(|e| format!("PDF 解析失败: {:?}", e))?;
+/// 字体预处理报告 — 一次解析同时产出「处理后的字节」与「已内嵌字体名单」
+///
+/// 这样 `load_file` 无需为收集名单再解析一次 PDF（原实现要解析 4 次）。
+pub struct FontEmbedReport {
+    /// 处理后的 PDF 字节（无需替换时与输入同一份内容）
+    pub data: Vec<u8>,
+    /// 文档中**已内嵌轮廓**的字体名（小写, 含原始 BaseFont 名与去子集前缀名）。
+    /// 这些字体应由 PDFium 用原生字形/字宽/字重渲染，JS 端字体提供器一律不得顶替。
+    pub embedded_names: std::collections::HashSet<String>,
+}
 
-    let type0_id = build_embedded_font(&mut doc, font_bytes, &uni2cid);
+/// 进程内缓存的 Unicode → CID 映射表。
+///
+/// 原实现在每次 `embed_cjk_fonts` 调用时都重建（30890 个条目），
+/// 属于可忽略但无意义的重复开销，这里改为首次使用时构建一次。
+fn unicode_to_cid_cached() -> &'static HashMap<u32, u32> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<HashMap<u32, u32>> = OnceLock::new();
+    CACHE.get_or_init(build_unicode_to_cid)
+}
+
+/// 核心: 把未嵌入/不可渲染的中文字体替换为内嵌的 NotoSansSC
+///
+/// 准入原则(性能关键): 只处理"确实无法渲染"的字体。
+/// - 字体已内嵌(FontFile/FontFile2/FontFile3) → PDFium 可自行渲染, 一律跳过。
+///   注意 ToUnicode 只影响文本提取/复制, 不影响字形渲染; 字形渲染依赖
+///   CIDToGIDMap + 内嵌轮廓, 因此"ToUnicode 有空洞"不构成替换理由。
+/// - 若全文档没有一个字体需要替换, 直接返回原始字节, 不做内容流重写与保存,
+///   避免 42KB 文件被撑到数 MB 后拖慢后续解析与渲染。
+///
+/// 返回 `Err` 的第二个分量在任何情况下都携带已扫描到的内嵌字体名单，
+/// 便于调用方在嵌入失败时仍能正确门控 JS 字体替换。
+pub fn embed_cjk_fonts(
+    pdf_bytes: &[u8],
+    font_bytes: &[u8],
+) -> Result<FontEmbedReport, (String, std::collections::HashSet<String>)> {
+    let doc = Document::load_mem(pdf_bytes).map_err(|e| {
+        (
+            format!("PDF 解析失败: {:?}", e),
+            std::collections::HashSet::new(),
+        )
+    })?;
+    embed_cjk_fonts_with_doc(doc, pdf_bytes, font_bytes)
+}
+
+/// 同上，但复用调用方已解析好的文档（避免同一份 PDF 被反复完整解析）。
+///
+/// `pdf_bytes` 仅在「无需替换」时用于原样返回，因此必须与 `doc` 来源一致。
+pub fn embed_cjk_fonts_with_doc(
+    mut doc: Document,
+    pdf_bytes: &[u8],
+    font_bytes: &[u8],
+) -> Result<FontEmbedReport, (String, std::collections::HashSet<String>)> {
+    install_panic_hook();
+
     let pages: Vec<ObjectId> = doc.page_iter().collect();
 
     // Pass 1: 分析每个页面字体, 决定哪些需要替换, 并准备 code->unicode 映射
     let mut analysis: Vec<(ObjectId, HashMap<String, (CodeEncoding, HashMap<u32, u32>)>)> = Vec::new();
-    let mut to_replace: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut to_replace: BTreeMap<ObjectId, String> = BTreeMap::new();
+    // 已内嵌字体名单: 与替换判定在同一遍遍历中产出, 避免二次解析 PDF
+    let mut embedded_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for &page_id in &pages {
         let font_entries = get_page_font_ids(&doc, page_id);
@@ -1069,6 +1745,31 @@ pub fn embed_cjk_fonts(pdf_bytes: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, S
                 Ok(d) => d,
                 Err(_) => continue,
             };
+
+            // 先记录"已内嵌轮廓"的字体名。这一步必须在任何提前 `continue`
+            // 之前完成, 否则字体会因为编码无法识别等原因漏出名单,
+            // 导致 JS 端字体提供器把它顶替掉(正是"偏左 + 加粗"的根因)。
+            //
+            // 【性能关键】已内嵌字体在这里直接跳到下一个字体, 不再做
+            // detect_encoding / ToUnicode 解析 / cmap(GID→Unicode) 反查。
+            // 那些步骤只为"重写内容流"服务; 已内嵌字体既然原样保留, 推导出的
+            // code→unicode 永远用不到。实测单页 6 字体的文档, 光是
+            // parse_truetype_gid_to_unicode 就要 2 秒以上(每次解析生成
+            // 65535 条映射), 全部属于纯浪费 —— 这正是"打开比原生引擎慢很多"的主因。
+            if font_is_embedded_and_renderable(&doc, &fdict) {
+                if let Ok(Object::Name(n)) = fdict.get(b"BaseFont".as_ref()) {
+                    let base = String::from_utf8_lossy(n).to_string();
+                    if !base.is_empty() {
+                        embedded_names.insert(base.to_lowercase());
+                        let stripped = strip_subset_prefix(&base);
+                        if !stripped.is_empty() {
+                            embedded_names.insert(stripped.to_lowercase());
+                        }
+                    }
+                }
+                continue;
+            }
+
             let enc = match detect_encoding(&fdict) {
                 Some(e) => e,
                 None => {
@@ -1104,19 +1805,24 @@ pub fn embed_cjk_fonts(pdf_bytes: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, S
                         code_to_unicode = parse_tounicode_cid_to_unicode(&tu);
                         web_sys::console::log_1(&format!("[font_embed] font={} ToUnicode mappings={}", name, code_to_unicode.len()).into());
                     }
-                    if code_to_unicode.is_empty() {
-                        match get_embedded_font_bytes(&doc, &fdict) {
-                            Some(emb) => {
-                                web_sys::console::log_1(&format!("[font_embed] font={} embedded font bytes={}", name, emb.len()).into());
-                                let g2u = parse_truetype_gid_to_unicode(&emb);
-                                web_sys::console::log_1(&format!("[font_embed] font={} fallback TrueType cmap mappings={}", name, g2u.len()).into());
-                                if !g2u.is_empty() {
-                                    code_to_unicode = build_cid_to_unicode_from_gid(&cid_to_gid, &g2u);
-                                    web_sys::console::log_1(&format!("[font_embed] font={} final cid->unicode mappings={} (used CIDToGIDMap={})", name, code_to_unicode.len(), has_cidgid).into());
+                    // 修正: 原先只在 ToUnicode 完全为空时才回退, 导致"ToUnicode 非空但
+                    // 存在空洞"时(实测 SimSun,Bold 有 10/57 个码位无映射) 对应字符被
+                    // remap_string 写成 CID 0 变成豆腐块。此处改为"补齐空洞":
+                    // 用内嵌 TrueType 的 GID->Unicode 反查填充 ToUnicode 缺失的条目,
+                    // 已有条目仍以 ToUnicode 为准(不被覆盖)。
+                    let before = code_to_unicode.len();
+                    if before == 0 || code_to_unicode.len() < 512 {
+                        if let Some(emb) = get_embedded_font_bytes(&doc, &fdict) {
+                            let g2u = parse_truetype_gid_to_unicode(&emb);
+                            if !g2u.is_empty() {
+                                let from_gid = build_cid_to_unicode_from_gid(&cid_to_gid, &g2u);
+                                for (k, v) in from_gid {
+                                    code_to_unicode.entry(k).or_insert(v);
                                 }
-                            }
-                            None => {
-                                web_sys::console::log_1(&format!("[font_embed] font={} no embedded font bytes found", name).into());
+                                web_sys::console::log_1(&format!(
+                                    "[font_embed] font={} cmap 补齐: {} -> {} (used CIDToGIDMap={})",
+                                    name, before, code_to_unicode.len(), has_cidgid
+                                ).into());
                             }
                         }
                     }
@@ -1125,12 +1831,14 @@ pub fn embed_cjk_fonts(pdf_bytes: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, S
                         code_to_unicode = parse_tounicode_cid_to_unicode(&tu);
                         web_sys::console::log_1(&format!("[font_embed] font={} ToUnicode mappings={}", name, code_to_unicode.len()).into());
                     }
-                    if code_to_unicode.is_empty() {
+                    // 同上: 非 CIDFontType2 也做补齐而非"仅空时回退"
+                    if code_to_unicode.len() < 512 {
                         if let Some(emb) = get_embedded_font_bytes(&doc, &fdict) {
                             let g2u = parse_truetype_gid_to_unicode(&emb);
-                            web_sys::console::log_1(&format!("[font_embed] font={} fallback TrueType cmap mappings={}", name, g2u.len()).into());
                             if !g2u.is_empty() {
-                                code_to_unicode = g2u;
+                                for (k, v) in g2u {
+                                    code_to_unicode.entry(k).or_insert(v);
+                                }
                             }
                         }
                     }
@@ -1167,6 +1875,11 @@ pub fn embed_cjk_fonts(pdf_bytes: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, S
             if !cjk {
                 continue;
             }
+            // 说明: "字体已内嵌则跳过"的门控已在循环开头完成(那里还顺带收集了
+            // 已内嵌字体名单), 走到这里的都是确实需要替换的未内嵌字体。
+            // 两个判据统一由 font_is_embedded_and_renderable 提供, 不得各自实现,
+            // 否则会出现"名单里有、却仍被替换"的不一致(曾导致 42KB→16MB 与渲染失真)。
+            //
             // IdentityCid 必须能推导出 Unicode, 否则无法安全替换
             if let CodeEncoding::IdentityCid = enc {
                 if code_to_unicode.is_empty() {
@@ -1178,33 +1891,80 @@ pub fn embed_cjk_fonts(pdf_bytes: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, S
             }
 
             font_map.insert(name.clone(), (enc, code_to_unicode));
-            to_replace.insert(fid);
+            to_replace.insert(fid, detect_name.clone());
         }
         analysis.push((page_id, font_map));
     }
 
     if to_replace.is_empty() {
-        return Ok(pdf_bytes.to_vec());
+        // 没有需要替换的字体(绝大多数已内嵌字体的 PDF 都走这条路径):
+        // 直接返回原始字节, 既不构建内嵌字体对象, 也不重写内容流与保存。
+        web_sys::console::log_1(
+            &format!(
+                "[font_embed] 无需替换任何字体, 跳过处理 ({} 字节原样返回, 已内嵌字体 {} 个)",
+                pdf_bytes.len(),
+                embedded_names.len()
+            )
+            .into(),
+        );
+        return Ok(FontEmbedReport {
+            data: pdf_bytes.to_vec(),
+            embedded_names,
+        });
     }
+
+    // 惰性构建: 只有确认存在待替换字体后, 才提取 CFF 并生成内嵌字体对象,
+    // 避免对无需处理的 PDF 白拷数 MB 字体数据。
+    // 注意: uni2cid 表在 Pass 1 期间并不需要, 放到这里才构建(且进程内只构建一次),
+    // 使其不进入"无字体需替换"这条最常见路径。
+    let uni2cid = unicode_to_cid_cached();
+
+    // 惰性构建: 只有确认存在待替换字体后, 才提取 CFF 并生成内嵌字体对象,
+    // 避免对无需处理的 PDF 白拷数 MB 字体数据。
+    //
+    // 按字重分组: 原文档通常同时存在 "SimSun" 与 "SimSun,Bold" 两种字体,
+    // 若统一替换为同一个 Regular 字体对象, 粗体语义会全部丢失。
+    // 这里为"常规"与"粗体"各建一个字体对象(共用同一份 CFF 流由 build_embedded_font 内部处理)。
+    let mut template_regular: Option<ObjectId> = None;
+    let mut template_bold: Option<ObjectId> = None;
+    for (_, base_name) in to_replace.iter() {
+        let is_bold = detect_font_weight(font_bytes, base_name).bold;
+        if is_bold {
+            if template_bold.is_none() {
+                template_bold = Some(build_embedded_font(&mut doc, font_bytes, uni2cid, base_name));
+            }
+        } else if template_regular.is_none() {
+            template_regular = Some(build_embedded_font(&mut doc, font_bytes, uni2cid, base_name));
+        }
+    }
+    let fallback_id = template_regular.or(template_bold);
 
     // Pass 2: 重写各页内容流 (可变借用 doc)
     for (page_id, font_map) in &analysis {
         for content_id in doc.get_page_contents(*page_id) {
             let content_data = {
-                let obj = doc.get_object(content_id).map_err(|e| e.to_string())?;
-                let stream = obj.as_stream().map_err(|_| "内容流不是 Stream".to_string())?;
+                let obj = doc
+                    .get_object(content_id)
+                    .map_err(|e| (e.to_string(), embedded_names.clone()))?;
+                let stream = obj
+                    .as_stream()
+                    .map_err(|_| ("内容流不是 Stream".to_string(), embedded_names.clone()))?;
                 stream
                     .decompressed_content()
                     .unwrap_or_else(|_| stream.content.clone())
             };
-            let content = Content::decode(&content_data)
-                .map_err(|e| format!("内容流解码失败: {:?}", e))?;
-            let rewritten = rewrite_operations(content.operations, font_map, &uni2cid);
+            let content = Content::decode(&content_data).map_err(|e| {
+                (
+                    format!("内容流解码失败: {:?}", e),
+                    embedded_names.clone(),
+                )
+            })?;
+            let rewritten = rewrite_operations(content.operations, font_map, uni2cid);
             let encoded = Content {
                 operations: rewritten,
             }
             .encode()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (e.to_string(), embedded_names.clone()))?;
             // 关键: 必须用 set_plain_content 去掉原流上的 /Filter (如 FlateDecode),
             // 否则写入的未压缩内容会被当成压缩数据解压, 导致内容流为空/损坏。
             if let Ok(Object::Stream(s)) = doc.get_object_mut(content_id) {
@@ -1213,30 +1973,58 @@ pub fn embed_cjk_fonts(pdf_bytes: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, S
         }
     }
 
-    // Pass 3: 替换字体对象为内嵌 Type0 字体 (共享同一 type0_id 的子对象)
-    let type0_template = match doc.get_object(type0_id) {
-        Ok(Object::Dictionary(d)) => Some(d.clone()),
-        _ => None,
-    };
-    if let Some(template) = type0_template {
-        for &font_id in &to_replace {
-            if let Ok(mut obj) = doc.get_object_mut(font_id) {
-                *obj = Object::Dictionary(template.clone());
-            }
+    // Pass 3: 替换字体对象为内嵌 Type0 字体
+    // 常规字体指向常规模板, 粗体字体指向粗体模板(维持原字重语义)。
+    for (font_id, base_name) in to_replace.iter() {
+        let is_bold = detect_font_weight(font_bytes, base_name).bold;
+        let target = if is_bold {
+            template_bold.or(fallback_id)
+        } else {
+            template_regular.or(fallback_id)
+        };
+        let Some(tid) = target else { continue };
+        let template = match doc.get_object(tid) {
+            Ok(Object::Dictionary(d)) => d.clone(),
+            _ => continue,
+        };
+        if let Ok(obj) = doc.get_object_mut(*font_id) {
+            *obj = Object::Dictionary(template);
         }
     }
 
     let mut out = Vec::new();
-    doc.save_to(&mut out)
-        .map_err(|e| format!("PDF 保存失败: {:?}", e))?;
-    Ok(out)
+    doc.save_to(&mut out).map_err(|e| {
+        (
+            format!("PDF 保存失败: {:?}", e),
+            embedded_names.clone(),
+        )
+    })?;
+    Ok(FontEmbedReport {
+        data: out,
+        embedded_names,
+    })
 }
 
-/// WASM 对外接口: 自动嵌入中文字体
+/// WASM 内部接口: 自动嵌入中文字体, 并同时返回已内嵌字体名单
 ///
 /// 从 JS 已注册的字体中取 NotoSansSC (回退 song 别名)。若 PDF 无需处理或出错,
 /// 返回原始字节, 不影响正常渲染。
-pub fn preprocess_pdf_for_cjk(pdf_bytes: &[u8]) -> Vec<u8> {
+///
+/// 【关键】即便未注册 CJK 字体(必须跳过嵌入)或嵌入失败, 也仍要扫描并返回
+/// 已内嵌字体名单 —— JS 端字体提供器据此拒绝顶替这些字体, 否则会同时造成
+/// 字宽失真(空格变窄导致整行左移)、字形失真(宋体→黑体)与字重失真(粗上加粗)。
+pub fn preprocess_pdf_for_cjk(pdf_bytes: &[u8]) -> FontEmbedReport {
+    match Document::load_mem(pdf_bytes) {
+        Ok(doc) => preprocess_pdf_for_cjk_with_doc(doc, pdf_bytes),
+        Err(_) => FontEmbedReport {
+            data: pdf_bytes.to_vec(),
+            embedded_names: std::collections::HashSet::new(),
+        },
+    }
+}
+
+/// 同上，但复用调用方已解析好的文档（`load_file` 走这条路径，全程只解析一次 PDF）。
+pub fn preprocess_pdf_for_cjk_with_doc(doc: Document, pdf_bytes: &[u8]) -> FontEmbedReport {
     let font_bytes = crate::font_provider::get_registered_font("notosanssc")
         .or_else(|| crate::font_provider::get_registered_font("song"))
         .or_else(|| crate::font_provider::get_registered_font("stsong-light"))
@@ -1246,25 +2034,40 @@ pub fn preprocess_pdf_for_cjk(pdf_bytes: &[u8]) -> Vec<u8> {
         Some(f) if !f.is_empty() => f,
         _ => {
             web_sys::console::warn_1(&"[font_embed] 未注册中文字体, 跳过自动嵌入".into());
-            return pdf_bytes.to_vec();
+            let embedded_names = collect_embedded_font_names_from_doc(&doc);
+            return FontEmbedReport {
+                data: pdf_bytes.to_vec(),
+                embedded_names,
+            };
         }
     };
 
-    match embed_cjk_fonts(pdf_bytes, &font_bytes) {
-        Ok(out) => {
+    match embed_cjk_fonts_with_doc(doc, pdf_bytes, &font_bytes) {
+        Ok(report) => {
             web_sys::console::log_1(
                 &format!(
-                    "[font_embed] 自动嵌入中文字体完成: {} -> {} 字节",
+                    "[font_embed] 自动嵌入中文字体完成: {} -> {} 字节, 已内嵌字体 {} 个",
                     pdf_bytes.len(),
-                    out.len()
+                    report.data.len(),
+                    report.embedded_names.len()
                 )
                 .into(),
             );
-            out
+            report
         }
-        Err(e) => {
+        Err((e, names)) => {
             web_sys::console::warn_1(&format!("[font_embed] 嵌入失败, 使用原字节: {}", e).into());
-            pdf_bytes.to_vec()
+            // 失败时名单可能只扫到一部分, 用独立扫描补齐(多一次解析换取正确性,
+            // 仅发生在异常路径, 不影响正常打开速度)
+            let embedded_names = if names.is_empty() {
+                collect_embedded_font_names(pdf_bytes)
+            } else {
+                names
+            };
+            FontEmbedReport {
+                data: pdf_bytes.to_vec(),
+                embedded_names,
+            }
         }
     }
 }

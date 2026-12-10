@@ -16,7 +16,7 @@
 |---|---|---|---|
 | PDF 渲染（位图） | ✅ | `render.rs:284` `render_all_pdf_pages` | 经 `pdfium-render` 0.9.2 出图，叠加印章图层 |
 | OFD 渲染（矢量） | ✅ 近似 | `render.rs:563` `render_all_ofd_pages` | Canvas2D 绘制文本/路径(含 SVG 圆弧)/图片/注释 |
-| 中文字体渲染 | ✅ | `font_provider.rs` + `font_embed.rs` + `lib.rs:1286` | PDFium 字体提供器 + CID 字体自动嵌入双保险 |
+| 中文字体渲染 | ✅ | `font_provider.rs` + `font_embed.rs` + `lib.rs:1286` | PDFium 字体提供器 + CID 字体自动嵌入双保险；**已内嵌字体不再被替换**（见下） |
 | PDF 页数解析 | ✅ | `engine.rs:85` | 主路径 `lopdf::get_pages()`，文本扫描仅作回退 |
 | PDF 页面尺寸 | ✅ | `engine.rs:143`/`191`，`engine.rs:597` | `lopdf` 读 MediaBox，横向页不再写死 |
 | OFD 解析 | ✅ | `ofd_parser.rs:162` | ZIP + XML 真实解析 Text/Path/Image/注释/公共资源 |
@@ -79,6 +79,88 @@
 
 ---
 
+## 二·五、本轮修复：打开慢与渲染失真（2026-12-10）
+
+**现象**：打开一份 42KB、1 页、6 个字体全部内嵌的 PDF（`0901c3fa...pdf`）比原 C++/Qt 引擎慢很多，且渲染结果与原引擎不一致。
+
+**根因**：字体预处理的"准入判断"缺失——`is_font_embedded()` 写了但从未被调用，导致**每个 PDF 都被无差别替换字体**，既拖慢打开、又改变字形。
+
+| 缺陷 | 根因 | 修复 |
+|---|---|---|
+| 打开慢（主因） | 已内嵌字体仍走全套预处理：lopdf 解析 → 提取 7.6MB CFF → 全页内容流重写 → 保存，42KB 被撑到约 8MB | `font_embed.rs` 门控：`is_font_embedded && fontfile_stream_ok` → `continue`，不进入替换 |
+| 打开慢（放大） | `build_embedded_font` 在"是否需替换"判定**之前**无条件执行 | 移到 `to_replace` 非空之后，惰性构建 |
+| 字形整体改变 | SimHei/SimSun 被整体换成 NotoSansSC-Regular | 门控后已内嵌字体不再替换（根治） |
+| 粗体消失 | 3 个 `,Bold` 字体全被映射为 Regular，代码无 Bold 分支 | `detect_font_weight()`：按字体名 + `OS/2.fsSelection` 判定，分设权重 700 / `ForceBold`，常规与粗体各建一个模板 |
+| 文字变宽/右移 | 只设 `DW 1000`，无 `/W` 数组；原文空格实际宽 500 | `build_cid_width_array()`：读 `charset → CID→GID → hmtx` 得真实宽度，仅收录 ≠1000 的 669 个 CID（35 段，约 2.8KB） |
+| 缺字成豆腐块 | ToUnicode 有空洞时 `remap_string` 写 `unwrap_or(0)` → CID 0 | ① 用内嵌 TrueType cmap 补齐 ToUnicode 空洞；② 查不到时保留原码而非写 0 |
+| 渲染冗余 | `as_rgba_bytes()` 调用两次，其中一次对整幅位图做逐像素统计 | 单次转换 + 统计降为 `#[cfg(debug_assertions)]` |
+
+**关键认知**：`ToUnicode` 只影响文本提取/复制，**不影响字形渲染**；字形渲染依赖 `CIDToGIDMap + 内嵌轮廓`。因此"ToUnicode 有空洞"不构成替换字体的理由。
+
+**未实施（有据）**：`TJ` 数组的 kerning 重算。经核查该样本内容流无任何 `TJ` 数组，也无 `Tc/Tw/Tz` 字距操作符，缺少可验证样本时改动属投机，可能给其他文档引入回归。
+
+---
+
+## 二·六、二次修复：门控判据不一致 + 加载路径重复解析（2026-12-10 续）
+
+**现象**：上一轮修复后，打开仍慢（约 3.0s，原生引擎几乎瞬时），「因本人个人原因…」整段仍被加粗加黑，「申请人 / 日期」比福昕 PDF 编辑器偏左约 13%。
+
+**根因（两处，均为"看起来已修好、实际没生效"）**：
+
+### 缺陷 1：门控与名单收集用了不同的判据（致命）
+
+同一个"字体是否已内嵌"的判定，在两个地方实现了两遍：
+
+| 位置 | 当时调用 | 是否跟进 `DescendantFonts` | 结果 |
+|---|---|---|---|
+| 替换门控（Pass 1） | `fontfile_stream_ok()` | **否** | Type0 字体判为"未内嵌" → 被替换 |
+| 名单收集（供 JS） | `fontfile_stream_ok_expand()` | 是 | 6/6 正确跳过 |
+
+该样本 6 个字体**全部是 Type0 / CIDFontType2**，`FontFile2` 位于 `DescendantFonts → DescendantFont → FontDescriptor` 之下。于是：
+
+- JS 侧收到的名单是完整的 6/6，日志显示"字体已内嵌，保留原样不替换"；
+- 但 Rust 侧门控用非 `_expand` 版本，把其中 2 个判为未内嵌而**照样替换**；
+- 42,779 字节的 PDF 被撑到 **16,933,106 字节（16MB）**，并引入 8MB CFF 流；
+- 字形从宋体变黑体 + 原文 `2 Tr` 描边 → "粗上加粗"；字宽变化 → 整行左移。
+
+**修复**：抽出唯一判据，三处共用，禁止各自实现：
+
+```rust
+pub fn font_is_embedded_and_renderable(doc: &Document, dict: &Dictionary) -> bool {
+    is_font_embedded(doc, dict) && fontfile_stream_ok_expand(doc, dict)
+}
+```
+
+### 缺陷 2：加载路径重复解析 + 渲染两遍
+
+| 缺陷 | 根因 | 修复 |
+|---|---|---|
+| 一次打开解析 4 遍 PDF | `load_file` 串行调用 `parse_existing_signatures` / `preprocess_pdf_for_cjk` / `compute_pdf_page_sizes` / `doc.load_file`，各自 `lopdf::load_mem` | 只解析一次，产出页数/签章/页面尺寸，再把 `Document` 所有权交给字体模块复用（`load_file_with_page_count` / `preprocess_pdf_for_cjk_with_doc` / `embed_cjk_fonts_with_doc`） |
+| 全量渲染两遍 | `LoadFile` 内按默认 FitWidth 渲染一次，前端紧接着 `SetPageMode(1,100)` 切到 Original 又渲染一次 | ① `set_page_mode` 返回"配置是否真变化"，未变化则跳过；② 前端改为**先** `SetPageMode` **再** `LoadFile`（文档未打开时只更新配置） |
+| 字体扫描 2.2s | 已内嵌字体仍做 `detect_encoding` + ToUnicode 解析 + `parse_truetype_gid_to_unicode`（每次生成 65535 条映射） | 门控命中后立即 `continue`，不做任何映射推导——已内嵌字体不重写内容流，映射永远用不到 |
+| 渲染前克隆整份文档 | `refresh_render` 里 `engine.doc.state.clone()`，`DocState` 含整份 `raw_data` | 改为借用 `&engine.doc.state` |
+| PDFium 加载再拷一份 | `load_pdf_from_byte_vec(doc_state.raw_data.clone())` | 改 `load_pdf_from_byte_slice(&doc_state.raw_data)` |
+| `uni2cid` 每次重建 | 30890 条映射每次 `embed_cjk_fonts` 都重建 | `OnceLock` 进程内缓存；且延后到"确有字体需替换"时才构建 |
+
+**量化结果**（同一份 42,779 字节、1 页、6 字体全内嵌的样本）：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| 加载耗时 | 3,013 ms | **142 ms** |
+| 处理后文档大小 | 16,933,106 字节 | **42,779 字节**（原样） |
+| 被替换的字体 | 2 个（Type0） | **0 个** |
+| 字体扫描阶段 | ~2,200 ms | **~20 ms** |
+| 「申请人」起点 | 22.86% | **35.63%**（福昕 35.82%，偏差 1.1px） |
+| 「日期」起点 | 51.29% | **65.04%**（福昕 65.11%，偏差 0.4px） |
+
+**关键认知**：
+1. 同一语义的判定**绝不能在多处各写一遍**——两处实现细微不同，就会出现"日志说已跳过、实际仍被替换"的鬼影。
+2. 门控要**尽早 `continue`**。判完"不需要处理"却继续做昂贵的映射推导，是纯浪费：本样本光 cmap 反查就占 2.2 秒。
+
+**验证方式**：新增 `test/browser-check.mjs`、`test/perf-probe.mjs`（基于系统 Chrome 的 CDP 直驱，零依赖），实测引擎内部加载耗时、字体名单、canvas 数量与截图，并用像素测量核对「申请人 / 日期」横向位置。
+
+---
+
 ## 三、当前真正待办（按对"可被信任"的影响排序）
 
 ### P0 — 签名可被第三方验证
@@ -106,7 +188,7 @@
 |---|---|---|
 | 体积 | 31 MB（Qt + Emscripten） | **2.44 MB**（约 7.9%） |
 | 渲染 | Qt 内置，PDF+OFD 高保真 | PDFium（PDF 真）+ Canvas2D（OFD 近似） |
-| 字体 | 内嵌 + 在线字体列表 + 平台提供器 | CID 自动嵌入 + PDFium 提供器（中文已解决） |
+| 字体 | 内嵌 + 在线字体列表 + 平台提供器 | CID 自动嵌入 + PDFium 提供器（中文已解决）；已内嵌字体走原样透传 |
 | 签章信任 | 真实 CA/云证书 + 真实私钥 | 结构真实，**默认证书/密钥仍是测试数据** |
 | 签名来源 | 云签 / UKey / 手机盾 | 云签 ✅、UKey ⚠️（未接硬件回退 MOCK）、手机盾 ❌ |
 | 验签 | 完整（含国密签名值） | CMS/RSA ✅，国密签名值 ❌（仅摘要） |

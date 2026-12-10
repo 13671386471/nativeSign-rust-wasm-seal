@@ -116,7 +116,10 @@ where
 /// 触发渲染刷新
 fn refresh_render() {
     with_engine(|engine| {
-        let doc_state = engine.doc.state.clone();
+        // 【性能关键】直接借用文档状态, 不做 clone。
+        // DocState 内含整份 `raw_data`(原始 PDF 字节, 含数 MB 内嵌字体流),
+        // 每次渲染前克隆一遍等于白拷一份文档, 是无谓的内存与时间开销。
+        let doc_state = &engine.doc.state;
         web_sys::console::log_1(&format!("[refresh] doc_type={:?} page_count={} is_opened={}",
             doc_state.doc_type, doc_state.page_count, doc_state.is_opened).into());
 
@@ -126,7 +129,7 @@ fn refresh_render() {
             return;
         }
 
-        if let Err(e) = engine.render.refresh(&doc_state) {
+        if let Err(e) = engine.render.refresh(doc_state) {
             web_sys::console::error_1(&format!("[refresh] 渲染失败: {:?}", e).into());
         }
     });
@@ -177,26 +180,68 @@ pub fn regist_listener(event_name: &str, js_func_name: &str, _async: bool) -> Re
 // ---- 文档操作 API ----
 
 /// 加载文件
+///
+/// 【性能关键】整个加载路径对同一份 PDF 只做**一次** lopdf 完整解析。
+/// 原实现串行解析 4 次（签章解析 / 字体预处理 / 页面尺寸 / 文档加载），
+/// 同一份含内嵌 CJK 字体流的字节被反复解析，单页文档也要多花数百毫秒。
+/// 现在只解析一次，产出：
+///   - 页数       → 直接交给 `DocumentEngine::load_file_with_page_count`
+///   - 签章列表   → 复用同一 `&Document`
+///   - 页面尺寸   → 复用同一 `&Document`
+///   - 已内嵌字体名单 → 与字体预处理合并扫描
+/// 之后把这份 `Document` 的所有权直接交给字体模块，由它在其上判定/替换并落盘，
+/// 不再重新解析。（无需替换时它原样返回输入字节。）
 #[wasm_bindgen]
 pub async fn load_file(file_data: Vec<u8>, file_name: &str) -> Result<String, JsValue> {
     let result = with_engine(|engine| {
         engine.render.reset(); // 清除旧文档的渲染元素
 
-        // 第一步：在原始数据上解析已有签章（预处理可能损坏 PDF 结构）
-        let existing_seals = if file_name.to_lowercase().ends_with(".pdf") {
-            engine::DocumentEngine::parse_existing_signatures(&file_data)
-                .unwrap_or_default()
+        let is_pdf = file_name.to_lowercase().ends_with(".pdf");
+
+        // ===== 唯一一次完整解析 =====
+        let parsed = if is_pdf {
+            engine::DocumentEngine::load_pdf(&file_data)
         } else {
-            Vec::new()
+            None
         };
 
-        // 第二步：预处理嵌入中文字体（仅对 PDF 文件）
-        let is_pdf = file_name.to_lowercase().ends_with(".pdf");
-        let processed = if is_pdf {
-            font_embed::preprocess_pdf_for_cjk(&file_data)
-        } else {
-            file_data.to_vec()
+        // 第一步：在原始数据上解析已有签章（预处理可能损坏 PDF 结构）
+        let existing_seals = match parsed.as_ref() {
+            Some(pdf) => engine::DocumentEngine::parse_signatures_from_doc(pdf),
+            None => Vec::new(),
         };
+
+        // 页面尺寸从原始字节计算并缓存：横向页/继承 MediaBox 时，
+        // 预处理后的字节可能读不到 MediaBox，导致命中测试按 595×842 兜底而失效。
+        let page_sizes = match parsed.as_ref() {
+            Some(pdf) => engine::DocumentEngine::page_sizes_from_doc(pdf),
+            None => {
+                if is_pdf {
+                    Vec::new()
+                } else {
+                    engine::DocumentEngine::compute_ofd_page_sizes(&file_data)
+                }
+            }
+        };
+
+        // 第二步：预处理嵌入中文字体（仅对 PDF）；把解析结果交给它复用
+        let (processed, embedded_names) = if is_pdf {
+            let report = match parsed {
+                Some(pdf) => font_embed::preprocess_pdf_for_cjk_with_doc(pdf, &file_data),
+                None => font_embed::FontEmbedReport {
+                    data: file_data.to_vec(),
+                    embedded_names: std::collections::HashSet::new(),
+                },
+            };
+            (report.data, report.embedded_names)
+        } else {
+            (file_data.to_vec(), std::collections::HashSet::new())
+        };
+
+        // 把已内嵌字体名单交给 JS 字体提供器（供其拒绝顶替这些字体）。
+        // 名单很小（几个到几十个字符串），跨边界开销可忽略。
+        publish_embedded_font_names(&embedded_names);
+
         // 原始字节（预处理前）仅在与预处理结果不同（即真的做了字体嵌入）时保留，
         // 供文本搜索使用：搜索基于原始 PDF（体积小、原生 ToUnicode），
         // 避免每次搜索都重新解析内嵌字体后数 MB 的超大 PDF（会慢到不可用）。
@@ -206,16 +251,16 @@ pub async fn load_file(file_data: Vec<u8>, file_name: &str) -> Result<String, Js
             Vec::new()
         };
 
-        // 页面尺寸从原始字节计算并缓存：横向页/继承 MediaBox 时，
-        // 预处理后的字节可能读不到 MediaBox，导致命中测试按 595×842 兜底而失效。
-        let page_sizes = if is_pdf {
-            engine::DocumentEngine::compute_pdf_page_sizes(&file_data)
+        // 页面尺寸已在上面算出，页数可直接由它得出（PDF 一定有页面尺寸记录）
+        let known_page_count = if is_pdf && !page_sizes.is_empty() {
+            Some(page_sizes.len() as u32)
         } else {
-            engine::DocumentEngine::compute_ofd_page_sizes(&file_data)
+            None
         };
 
-        // 第三步：加载文件
-        engine.doc.load_file(processed, file_name)
+        // 第三步：加载文件（传入已知页数，跳过内部的重复解析）
+        engine.doc
+            .load_file_with_page_count(processed, file_name, known_page_count)
             .map(|_| "1".to_string())
             .map_err(|e| JsValue::from_str(&e))?;
         engine.doc.state.original_data = original_for_search;
@@ -728,8 +773,17 @@ pub async fn sign_data(data: &str, pin_code: &str) -> String {
 /// 设置页面模式
 #[wasm_bindgen]
 pub async fn set_page_mode(mode: i32, param: i32) {
-    with_engine(|engine| engine.render.set_page_mode(mode, param));
-    refresh_render();
+    // 仅在配置真实变化时才重渲染。打开文件后 `LoadFile` 已完成一次全量渲染，
+    // 前端紧接着的 `SetPageMode(1,100)` 若配置相同就无需再渲染一遍
+    // （全量渲染是逐页 PDFium 位图 + putImageData，开销很大）。
+    let changed = with_engine(|engine| engine.render.set_page_mode(mode, param));
+    if changed {
+        refresh_render();
+    } else {
+        web_sys::console::log_1(
+            &JsValue::from_str("[render] 页面模式未变化, 跳过重复渲染"),
+        );
+    }
 }
 
 /// 设置当前页
@@ -1282,9 +1336,50 @@ pub fn log(msg: &str) {
 ///
 /// 对未嵌入 CID 中文字体的 PDF, 在加载前注入 NotoSansSC 并改写内容流字符码,
 /// 使 PDFium WASM 可正确渲染中文。失败或无需处理时返回原始字节。
+///
+/// 注意: 常规加载路径由 `load_file` 内部直接调用 `font_embed::preprocess_pdf_for_cjk`，
+/// 并顺带取得已内嵌字体名单；本导出仅供外部单独调用测试。
 #[wasm_bindgen]
 pub fn preprocess_pdf_for_cjk(pdf: Vec<u8>) -> Vec<u8> {
-    font_embed::preprocess_pdf_for_cjk(&pdf)
+    font_embed::preprocess_pdf_for_cjk(&pdf).data
+}
+
+/// 收集 PDF 中所有"已内嵌字体"的名字清单 (JSON 数组, 全小写)。
+///
+/// 独立工具入口: 自行解析一次 PDF。常规加载路径不复用它 ——
+/// `load_file` 会把同一份名单通过 `publish_embedded_font_names` 主动推给 JS,
+/// 避免为了拿名单再解析一遍 PDF。
+#[wasm_bindgen]
+pub fn get_embedded_font_names(pdf: Vec<u8>) -> String {
+    let set = font_embed::collect_embedded_font_names(&pdf);
+    let mut v: Vec<String> = set.into_iter().collect();
+    v.sort();
+    serde_json::to_string(&v).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// 把「已内嵌字体名单」推送到 JS 端（`window.__embeddedFontNames`）。
+///
+/// 由 `load_file` 在字体预处理阶段直接调用，免去 JS 再解析一次 PDF。
+/// 直接操作 JS 全局对象而非经由 `js_sys::eval`，避免字符串拼接与脚本求值开销。
+fn publish_embedded_font_names(names: &std::collections::HashSet<String>) {
+    let Some(win) = web_sys::window() else { return };
+    let mut sorted: Vec<&String> = names.iter().collect();
+    sorted.sort();
+    let arr = js_sys::Array::new();
+    for n in sorted {
+        arr.push(&JsValue::from_str(n));
+    }
+    // new Set([...])
+    let set = js_sys::Set::new(&arr.into());
+    if js_sys::Reflect::set(
+        &win,
+        &JsValue::from_str("__embeddedFontNames"),
+        &set.into(),
+    )
+    .is_err()
+    {
+        web_sys::console::warn_1(&"[load_file] 写入 __embeddedFontNames 失败".into());
+    }
 }
 
 /// 获取引擎版本

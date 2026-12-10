@@ -143,4 +143,10 @@ OFD_Plugin.AddTrustAnchor(pemOrB64);
 | `local_wasm_module` 传错 | 中文字体提供器补丁失效，PDF 中文空白 | 传 wasm-bindgen 导出模块，不是 PDFium Emscripten 模块 |
 | lopdf 0.34 输出 | 字典键值无空格（`/Contents<...>`） | ByteRange 偏移计算需按实际输出长度算，勿假设空格 |
 | ToUnicode 去重 | 同一 CID 对应 Kangxi 字根与标准汉字时，文本提取拿到 ⼀ 而非 一 | 按 Unicode 优先级排序去重（标准 CJK 统一汉字优先） |
+| 字体替换的准入 | 无门控时对**已内嵌**字体也做替换：42KB PDF 被撑到 8MB（打开变慢）、字形/字重/字宽全变（渲染失真） | 替换前必须走**唯一判据** `font_is_embedded_and_renderable()`；已内嵌一律跳过，因为 `ToUnicode` 只影响文本提取，不影响字形渲染 |
+| 门控判据起分歧 | 日志显示"字体已内嵌，保留原样不替换"，实际仍被替换，42KB 被撑到 **16MB** | 同一语义的判定禁止多处各写一遍。Type0 的 `FontFile2` 藏在 `DescendantFonts → DescendantFont → FontDescriptor` 下，只查字体字典本身（`fontfile_stream_ok`）会漏判；门控与名单收集必须共用 `fontfile_stream_ok_expand` |
+| 门控命中后未早退 | 已内嵌字体仍做 ToUnicode 解析 + `parse_truetype_gid_to_unicode`（每次生成 65535 条映射），单页 6 字体白耗 2.2 秒 | 判完"不需要处理"必须立刻 `continue`。已内嵌字体不重写内容流，映射推导永远用不到 |
+| 加载路径重复解析 | 打开一次 PDF 解析 4 遍（签章/字体/页面尺寸/加载），单页文档多花数百毫秒 | 只解析一次 `lopdf::Document`，把页数传给 `load_file_with_page_count`、把 `Document` 所有权交给 `preprocess_pdf_for_cjk_with_doc` 复用 |
+| 全量渲染跑两遍 | `LoadFile` 按默认 FitWidth 渲染一次，前端随后 `SetPageMode(1,100)` 又渲染一次，打开耗时翻倍 | ① `set_page_mode` 返回配置是否真变化，未变则跳过；② 前端先 `SetPageMode` 再 `LoadFile`（文档未打开时只更新配置） |
+| `DW 1000` 缺 `/W` | 所有字形按 1000 算宽，空格/标点等 500 宽字符变宽，文字整体右移 | 必须从 `charset → CID→GID → hmtx` 生成 `/W`；注意 NotoSansSC 的 **CID ≠ GID**（gid=372 后分叉），不能直接拿 CID 当 hmtx 下标 |
 | wasm-pack Windows | 偶发 "failed to create temp dir" | 不要覆盖 `TEMP` 环境变量，直接重试 |

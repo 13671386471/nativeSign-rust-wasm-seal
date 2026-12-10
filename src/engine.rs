@@ -24,6 +24,18 @@ impl DocumentEngine {
     /// 加载文件到内存
     /// 对应 OFD_Plugin.LoadFile(file)
     pub fn load_file(&mut self, file_data: Vec<u8>, file_name: &str) -> Result<(), String> {
+        self.load_file_with_page_count(file_data, file_name, None)
+    }
+
+    /// 加载文件，并可传入调用方已解析出的页数（避免重复解析 PDF）。
+    ///
+    /// `known_page_count` 为 `None` 时才回退到自行解析（`parse_pdf_info`）。
+    pub fn load_file_with_page_count(
+        &mut self,
+        file_data: Vec<u8>,
+        file_name: &str,
+        known_page_count: Option<u32>,
+    ) -> Result<(), String> {
         // 检测文件类型
         let doc_type = if file_name.to_lowercase().ends_with(".pdf") {
             DocType::Pdf
@@ -38,10 +50,13 @@ impl DocumentEngine {
             file_name, doc_type, file_data.len()
         ).into());
 
-        // 解析文档获取元信息
-        let page_count = match doc_type {
-            DocType::Pdf => self.parse_pdf_info(&file_data)?,
-            DocType::Ofd => self.parse_ofd_info(&file_data)?,
+        // 解析文档获取元信息（优先用外部传入的页数，省掉一次完整解析）
+        let page_count = match known_page_count {
+            Some(n) if n > 0 => n,
+            _ => match doc_type {
+                DocType::Pdf => self.parse_pdf_info(&file_data)?,
+                DocType::Ofd => self.parse_ofd_info(&file_data)?,
+            },
         };
 
         // 计算文件大小(KB)
@@ -279,15 +294,35 @@ impl DocumentEngine {
             web_sys::console::log_1(&"[parse_seals] 数据为空, 跳过".into());
             return Ok(Vec::new());
         }
-
         web_sys::console::log_1(&format!("[parse_seals] 开始解析, 数据长度={}", data.len()).into());
+        let pdf = match Self::load_pdf(data) {
+            Some(p) => p,
+            None => return Ok(Vec::new()),
+        };
+        Ok(Self::parse_signatures_from_doc(&pdf))
+    }
 
-        let pdf = lopdf::Document::load_mem(data)
-            .map_err(|e| {
-                web_sys::console::log_1(&format!("[parse_seals] PDF加载失败: {}", e).into());
-                format!("PDF 加载失败: {}", e)
-            })?;
+    /// 统一的 PDF 解析入口 — 全流程只解析一次。
+    ///
+    /// 关键性能约束: `lopdf::Document::load_mem` 是 O(文件大小) 的完整解析,
+    /// 对含内嵌 CJK 字体(数 MB 字体流 + FlateDecode)的 PDF 尤其昂贵。
+    /// 原先 `load_file` 内部串行调用了 4 次(签章解析/字体预处理/页面尺寸/文档加载),
+    /// 同一份字节被反复解析, 单页文档也要多花数百毫秒。
+    /// 现在统一走本函数, 解析结果按页面树复用。
+    pub fn load_pdf(data: &[u8]) -> Option<lopdf::Document> {
+        match lopdf::Document::load_mem(data) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                web_sys::console::log_1(
+                    &format!("[parse_seals] PDF加载失败: {}", e).into(),
+                );
+                None
+            }
+        }
+    }
 
+    /// 解析 PDF 中已有的电子签章/签名域（内部实现, 复用外部已解析的文档）
+    pub fn parse_signatures_from_doc(pdf: &lopdf::Document) -> Vec<PlacedSeal> {
         let pages = pdf.get_pages();
         web_sys::console::log_1(&format!("[parse_seals] 找到 {} 页", pages.len()).into());
         let page_count = pages.len() as u32;
@@ -295,7 +330,7 @@ impl DocumentEngine {
         for pn in 0..page_count {
             let page_id = pdf.get_pages().get(&(pn + 1)).copied();
             let ph = if let Some(pid) = page_id {
-                Self::get_page_size_from_pdf(&pdf, pid).1
+                Self::get_page_size_from_pdf(pdf, pid).1
             } else {
                 842.0
             };
@@ -554,7 +589,7 @@ impl DocumentEngine {
             }
         }
 
-        Ok(seals)
+        seals
     }
 
     /// 从 lopdf Document 获取指定页面的高度
@@ -595,13 +630,19 @@ impl DocumentEngine {
 
     /// 从 PDF 原始字节计算每页尺寸（加载时缓存，供命中测试/落章使用）
     pub fn compute_pdf_page_sizes(data: &[u8]) -> Vec<(f64, f64)> {
+        match Self::load_pdf(data) {
+            Some(pdf) => Self::page_sizes_from_doc(&pdf),
+            None => Vec::new(),
+        }
+    }
+
+    /// 从已解析的文档计算每页尺寸（供 `load_file` 复用同一次解析结果）
+    pub fn page_sizes_from_doc(pdf: &lopdf::Document) -> Vec<(f64, f64)> {
         let mut out = Vec::new();
-        if let Ok(pdf) = lopdf::Document::load_mem(data) {
-            let mut pages: Vec<(u32, lopdf::ObjectId)> = pdf.get_pages().into_iter().collect();
-            pages.sort_by_key(|(n, _)| *n);
-            for (_, id) in pages {
-                out.push(Self::get_page_size_from_pdf(&pdf, id));
-            }
+        let mut pages: Vec<(u32, lopdf::ObjectId)> = pdf.get_pages().into_iter().collect();
+        pages.sort_by_key(|(n, _)| *n);
+        for (_, id) in pages {
+            out.push(Self::get_page_size_from_pdf(pdf, id));
         }
         out
     }

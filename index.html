@@ -245,7 +245,22 @@
         }
 
         // 字体提供器调试面板 — 把关键事件显示在页面左下角, 方便确认提供器是否被 PDFium 调用
-        const __fontStats = { install: 'pending', mapFont: 0, getFontData: 0, getFontDataFail: 0, lastMap: '', lastGetData: '' };
+        const __fontStats = { install: 'pending', mapFont: 0, getFontData: 0, getFontDataFail: 0, skipEmbedded: 0, lastMap: '', lastGetData: '' };
+
+        // ============================================================
+        // 已内嵌字体名单 — 决定 MapFont 是否允许顶替
+        // ------------------------------------------------------------
+        // PDF 自带内嵌轮廓的字体, 必须交还 PDFium 原生渲染, JS 提供器一律不得顶替:
+        //   1. 字宽失真 —— 例如 SimSun 空格 500/1000, NotoSansSC 空格仅 224/1000。
+        //      老式排版软件常用"连续空格"定位文字, 空格一变窄, 整行就左移。
+        //   2. 字形失真 —— 宋体(衬线)被换成黑体(无衬线), 笔画与字形结构都变。
+        //   3. 字重失真 —— SimSun,Bold 被换成 Regular, 叠加原文的 `2 Tr` 描边后
+        //      "粗上加粗", 肉眼明显发黑。
+        // 名单由 Rust 侧在 load_file 的字体预处理阶段直接推送到这里(免去重复解析 PDF)。
+        window.__embeddedFontNames = new Set();
+        // 已通过 register_font 注册到引擎的字体名(小写), 供精确匹配
+        window.__fontRegistryNames = new Set();
+
         function fontDebug(msg) {
             console.log('[font] ' + msg);
             const el = document.getElementById('fontDebug');
@@ -255,6 +270,8 @@
                     '安装状态: ' + __fontStats.install + '\n' +
                     'MapFont 调用: ' + __fontStats.mapFont + '\n' +
                     'GetFontData 调用: ' + __fontStats.getFontData + ' (失败 ' + __fontStats.getFontDataFail + ')\n' +
+                    '跳过已内嵌字体: ' + __fontStats.skipEmbedded + ' 次\n' +
+                    '已内嵌名单: ' + (window.__embeddedFontNames ? window.__embeddedFontNames.size : 0) + ' 项\n' +
                     '末次 MapFont: ' + __fontStats.lastMap + '\n' +
                     '末次 GetFontData: ' + __fontStats.lastGetData + '\n' +
                     '--- 最近事件 ---\n' + msg;
@@ -347,14 +364,61 @@
                     return null;
                 }
 
-                // 返回中文字体数据。本引擎面向中文版式文档, 对未嵌入的 CID/CJK 字体一律用
-                // 已加载的中文字体兜底, 确保中文可渲染 (嵌入字体如 Helvetica 不会走到这里)。
+                // 返回中文字体数据。仅对「PDF 未内嵌」的 CJK 字体做兜底替换。
+                //
+                // 【关键】必须跳过已内嵌字体:
+                //   PDF 自带内嵌字体时, PDFium 应使用其原生轮廓 + PDF 内定义的字宽。
+                //   若被我们替换成 NotoSansSC, 会同时造成三种失真:
+                //     1. 字宽失真 —— 例如 SimSun 空格 500/1000, 而 NotoSansSC 空格仅 224/1000。
+                //        老式排版软件常用「连续空格」定位文字, 空格一变窄, 整行就左移。
+                //     2. 字形失真 —— 宋体(衬线)被换成黑体(无衬线), 笔画粗细与字形结构都变。
+                //     3. 字重失真 —— SimSun,Bold 等粗体被换成 Regular; 叠加原文的 `2 Tr`
+                //        描边后"粗上加粗", 肉眼明显发黑。
+                //   故: 命中「已内嵌字体名单」一律 return null, 交还 PDFium 原生渲染。
                 function lookupFont(faceName, charset) {
-                    const lower = (faceName || '').toLowerCase();
+                    const raw = (faceName || '');
+                    const lower = raw.toLowerCase();
+
+                    // 1) 已内嵌字体 —— 确定性拒绝(名单由 Rust 侧 scan 得出, 见 get_embedded_font_names)
+                    if (window.__embeddedFontNames && window.__embeddedFontNames.size) {
+                        if (window.__embeddedFontNames.has(lower)) {
+                            fontDebug('跳过已内嵌字体(交还 PDFium 原生渲染): "' + raw + '"');
+                            __fontStats.skipEmbedded = (__fontStats.skipEmbedded || 0) + 1;
+                            return null;
+                        }
+                        // 去掉子集前缀再匹配一次 (如 "ABCDEF+SimSun" -> "simsun")
+                        const plus = lower.indexOf('+');
+                        if (plus === 6 && /^[a-z]{6}$/.test(lower.slice(0, 6))) {
+                            const stripped = lower.slice(7);
+                            if (window.__embeddedFontNames.has(stripped)) {
+                                fontDebug('跳过已内嵌字体(去前缀匹配): "' + raw + '" -> "' + stripped + '"');
+                                __fontStats.skipEmbedded = (__fontStats.skipEmbedded || 0) + 1;
+                                return null;
+                            }
+                        }
+                    }
+
+                    // 2) 精确匹配已注册字体名
+                    if (window.__fontRegistryNames && window.__fontRegistryNames.has(lower)) {
+                        return window.__customFontBytes;
+                    }
+
+                    // 3) 兜底: 仅对明确的 CJK 场景替换。
+                    //    收紧关键词: 去掉 sc/tc/cn 这类过短、误伤面过大的子串
+                    //    (例如 "Calibri" 含 "sc" 会被误判为 CJK, 导致西文字体被换成中文字体)。
+                    //
+                    //    注意: 这里不再用 bExact 做硬性拦截。
+                    //    精确准入已经由第 1 步的「已内嵌字体名单」保证 —— 那才是真正的
+                    //    判据(按 PDF 结构逐字体校验 FontFile 流非空)。若仍用 bExact 一刀切
+                    //    返回 null, 反而会让"确实未内嵌"的中文字体拿不到兜底字体,
+                    //    直接渲染成空白/豆腐块。
                     const CJK_CHARSET = (charset === 128 || charset === 129 || charset === 134 || charset === 136);
-                    const cjkName = /song|hei|kai|cjk|gb|cn|chinese|ming|fang|sc|tc/.test(lower);
-                    const anyCJK = window.__customFontBytes && (CJK_CHARSET || cjkName || !faceName);
-                    if (anyCJK) {
+                    const cjkName = /song|hei|kai|ming|fang|cjk|gb2312|gbk|big5|chinese/.test(lower);
+                    if (!window.__customFontBytes) {
+                        return null;
+                    }
+                    // 名称为空时只在明确 CJK 字符集下兜底(原实现无条件兜底, 会误伤西文)
+                    if (CJK_CHARSET || cjkName || !faceName) {
                         return window.__customFontBytes;
                     }
                     return null;
@@ -371,9 +435,14 @@
                 function cbMapFont(pThis, weight, italic, charset, pitch_family, face, bExact) {
                     const faceName = readCStr(face);
                     const cs = charset | 0;
+                    // bExact 是 int* 指针, 需解引用取调用方要求的值:
+                    //   1 = 必须精确匹配该字体名(不得用其他字体顶替)
+                    //   0 = 允许近似/兜底替换
+                    let exact = 0;
+                    try { if (bExact) exact = M.HEAPU32[(bExact) >> 2] | 0; } catch (e) { exact = 0; }
                     const data = lookupFont(faceName, cs);
                     if (!data) {
-                        fontDebug('MapFont 无匹配字体: "' + faceName + '" charset=' + cs + ' → 返回 0');
+                        fontDebug('MapFont 无匹配字体: "' + faceName + '" charset=' + cs + ' exact=' + exact + ' → 返回 0');
                         return 0;
                     }
                     const handle = nextHandle++;
@@ -590,6 +659,7 @@
                             wasmBindings.register_font(FONT_NAME, fontData);
                             window.__customFontBytes = fontData;   // 供 JS 端字体提供器使用
                             window.__customFontName = FONT_NAME;
+                            window.__fontRegistryNames.add(FONT_NAME.toLowerCase());
                             fontLoaded = true;
                             console.log('[boot] 本地字体加载成功, 大小:', fontData.length, 'bytes');
                         }
@@ -608,6 +678,7 @@
                                 wasmBindings.register_font(FONT_NAME, fontData);
                                 window.__customFontBytes = fontData;
                                 window.__customFontName = FONT_NAME;
+                                window.__fontRegistryNames.add(FONT_NAME.toLowerCase());
                                 fontLoaded = true;
                                 console.log('[boot] jsdelivr CDN 字体加载成功, 大小:', fontData.length, 'bytes');
                             }
@@ -698,6 +769,14 @@
                 try {
                     const arrayBuf = await file.arrayBuffer();
                     const data = new Uint8Array(arrayBuf);
+
+                    // 【性能关键】先设置页面模式, 再加载文件。
+                    // LoadFile 内部会自动做一次全量渲染; 若先 LoadFile 再 SetPageMode,
+                    // 会因为"默认 FitWidth → 目标 Original"的配置变化再全量渲染一遍,
+                    // 同一份文档被逐页渲染两次(PDFium 位图 + putImageData), 打开耗时翻倍。
+                    // 此处文档尚未打开, SetPageMode 只更新配置、不会触发渲染。
+                    await plugin.SetPageMode(1, 100);
+
                     await plugin.LoadFile(data, file.name);
 
                     const pages = await plugin.GetPageCount();
@@ -726,7 +805,6 @@
                     }
 
                     updatePageInfo(0, pages);
-                    await plugin.SetPageMode(1, 100);
                 } catch (e) {
                     alert('文件加载失败: ' + e.message);
                 }
