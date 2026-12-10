@@ -407,6 +407,64 @@ pub fn font_is_embedded_and_renderable(doc: &Document, dict: &Dictionary) -> boo
 
 ---
 
+## 二·十一、六次修复：OFD 文档渲染纯白（惰性渲染遗留回归，2026-12-10 续六）
+
+### 现象
+
+`D:/工作文档/贷款还款通知书-批发.ofd`（1 页，A4）在本项目中**整页纯白**。同目录下 `sample.ofd`（3 页）正常。
+
+### 定位过程
+
+1. **先排除文档本身** —— 包内结构完整：3 个 OTF 字体（`font_1/2/3.otf`，SimHei ×1 + SimSun ×2）全部内嵌，1 张 png 水印，`Content.xml` 46,527 字节含 66 个 `TextObject` + 89 个 `PathObject`。内容流的 `TextObject` 带 `Stroke="true"` 与 `<ofd:StrokeColor Value="0 0 0"/>`（无 `FillColor`），这是 OFD 文字"只描边或描边+填充"的正常写法。
+2. **抓渲染日志** —— 解析与绘制**全部走完**，无任何报错：
+
+   ```
+   [parse_ofd] page[0] id=1 objects=155 annotations=1 physical_box=210x297
+   [render] page[0] text=66 path=89 img=0 physical=209.6x297.0
+   [render] rendering page[0] canvas=594x842 base_scale=2.835 zoom=1.00
+   [render_text #0] font=sans-serif size=5.63mm→16.0px ctm=[1,0,0,1,73.8,33.9] text="贷"
+   [render_text #0] draw text="贷" at (0.00,5.63)
+   ...
+   [render] page[0] rendered 155 objects + 1 annotations
+   ```
+
+   但检查 canvas 实际像素：**`{"page":"0","painted":false,"w":1,"h":1}`** —— 后备缓冲是 **1×1**，而不是日志里说的 594×842。
+3. **定位到回归点** —— `create_page_canvas()` 在"三次改造（惰性渲染）"时被改成**有意只给 1×1 后备缓冲**（省内存，68 页文档曾因此省下 129.8MB）。PDF 路径在 `put_image_data` 之前会先扩容（`render_page_to_canvas` 里的 `canvas.set_width(bmp_w)`），但 **OFD 路径是矢量直接绘制、没有 `put_image_data` 这一步**，`render_ofd_canvas` 里直接 `let w = canvas.width()` 拿到的就是占位的 1×1。于是 155 个对象全部画在 1×1 位图上，超出部分被 Canvas 裁掉 → 页面全白。
+
+   即：**惰性渲染改造只同步了 PDF 路径，漏了 OFD 路径。**
+
+### 修复（`src/render.rs`，一处）
+
+`render_ofd_canvas()` 增加 `target_w` / `target_h` 两个参数，在取 `get_context("2d")` 之前先把后备缓冲扩到真实尺寸：
+
+```rust
+if canvas.width() != target_w as u32 || canvas.height() != target_h as u32 {
+    canvas.set_width(target_w as u32);
+    canvas.set_height(target_h as u32);
+}
+```
+
+调用点（`render_ofd_pages` 内）由 `create_page_canvas(page.index, pw, ph, page_count)` 之后传入同一个 `pw` / `ph`，与 PDF 路径保持一致的尺寸来源。
+
+### 回归结果
+
+| 样本 | 修复前 | 修复后 |
+|---|---|---|
+| `贷款还款通知书-批发.ofd` | canvas **1×1**，`painted:false`，纯白 | ✅ canvas 594×842，`painted:true`，标题/表格/落款全部正常 |
+| `sample.ofd`（3 页） | 正常 | ✅ 3/3 页全部 `painted:true` |
+| `高度不一致文件.pdf`（11 页） | — | ✅ 295 ms，首屏 2 页 |
+| `自测试文档.pdf`（68 页） | — | ✅ 797 ms，首屏 2 页 |
+
+`测试.ofd` 报 `ZIP 解压失败: invalid Zip archive` —— 该文件实为 **0 字节空文件**，报错合理，非缺陷。
+
+### 教训
+
+**同一条渲染链路上的多条分支（PDF / OFD），涉及"画布尺寸"这类不变式时，必须放在共用入口或每一条分支都显式处理。** 惰性渲染把"canvas 后备缓冲 = 1×1 占位"变成了一条隐含前提，PDF 分支补了扩容、OFD 分支没补，静态类型检查发现不了，日志也一切正常（因为绘制确实执行了，只是画到了看不见的 1×1 位图上）。
+
+判断渲染是否真的成功，**不能只看"渲染流程跑完 + 无报错"，必须读 canvas 的实际像素**。这也是 `canvas 总数 / 首屏已绘制` 这类断言（读 `getImageData` 判 `painted`）存在的意义 —— 本次正是它一眼暴露了 `w:1,h:1`。
+
+---
+
 ## 三、当前真正待办（按对"可被信任"的影响排序）
 
 ### P0 — 签名可被第三方验证

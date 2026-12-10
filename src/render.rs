@@ -947,22 +947,46 @@ impl RenderEngine {
         let canvas = self.create_page_canvas(page.index, pw, ph, page_count)?;
         web_sys::console::log_1(&format!("[render] rendering page[{}] canvas={}x{} base_scale={:.3} zoom={:.2}",
             page.index, pw, ph, base_scale, self.config.zoom).into());
-        let _ctx = self.render_ofd_canvas(&canvas, page, pb, base_scale, doc_state, &ofd.public_images)?;
+        let _ctx = self.render_ofd_canvas(&canvas, page, pb, base_scale, pw, ph, doc_state, &ofd.public_images)?;
         }
 
         Ok(())
     }
 
     /// 将 OFD 页面渲染到 canvas
+    ///
+    /// ## 为什么必须显式接收 `target_w` / `target_h` 并扩容后备缓冲
+    ///
+    /// `create_page_canvas` 有意把占位 canvas 的后备缓冲设成 **1×1**（省内存，
+    /// 见该函数注释）。PDF 路径在 `put_image_data` 之前会把尺寸扩到真实值
+    /// （见 `render_page_to_canvas` 里的 `canvas.set_width(bmp_w)`）。
+    ///
+    /// 但 OFD 路径是直接用 Canvas 2D 矢量绘制的，没有 `put_image_data` 这一步，
+    /// 早先直接从 `canvas.width()` 取宽高 —— 拿到的就是占位的 1×1，
+    /// 于是整页 155 个对象全部画在了一个 1×1 的位图上（标准行为是超出部分被裁掉），
+    /// 表现为**页面完全空白**。这是引入惰性渲染后留下的回归。
+    /// 修复：进入绘制前先用目标尺寸扩容，与 PDF 路径保持一致。
+    #[allow(clippy::too_many_arguments)]
     fn render_ofd_canvas(
         &self,
         canvas: &HtmlCanvasElement,
         page: &ofd_parser::OfdPage,
         physical_box: &ofd_parser::OfdRect,
         base_scale: f64,
+        target_w: i32,
+        target_h: i32,
         doc_state: &DocState,
         public_images: &std::collections::HashMap<String, Vec<u8>>,
     ) -> Result<CanvasRenderingContext2d, JsValue> {
+        // 【关键】先把后备缓冲扩到真实尺寸。占位阶段是 1×1，
+        // 不扩容则所有绘制都落在 1×1 位图上被裁掉，页面全白。
+        // 用 CSS 尺寸（style 里的 width/height）而非 canvas.width 作为依据，
+        // 保证矢量坐标系与版面一致。
+        if canvas.width() != target_w as u32 || canvas.height() != target_h as u32 {
+            canvas.set_width(target_w as u32);
+            canvas.set_height(target_h as u32);
+        }
+
         let ctx = canvas
             .get_context("2d")
             .map_err(|_| JsValue::from_str("无法获取 Canvas 2D 上下文"))?
