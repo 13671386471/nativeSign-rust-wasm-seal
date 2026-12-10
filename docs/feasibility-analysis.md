@@ -1,159 +1,137 @@
-# 未实现功能的 Rust/WASM 实现可行性分析
+# 剩余功能的 Rust/WASM 实现可行性分析
 
-> 结论先行：**从 Rust 语言与 WASM 生态角度，没有任何实现阻塞点。** 上一文档列出的所有“未实现/MOCK”功能，都能用 Rust 在浏览器 WASM 里写出来。
-> 真正的“卡点”只有两类：
-> 1. **外部信任/集成基础设施**（CA 私钥、云签/UKey/手机盾/TSA/DCS 服务端）——与语言无关，是后端或本机代理问题；
-> 2. **少量“工程量”问题**（OFD 高保真渲染、完整 PDF↔OFD 转换）——不是技术不可行，是大。
+> **文档定位更新（2026-12-09）**：本文原为"未实现功能"清单。经本轮源码全量核对，原清单 16 项中已有 9 项落地为真实实现（见 `docs/feature-status.md` §二）。本文现只分析**仍未落地**的部分，并保留已落地项的结论作为记录。
 >
-> 关键依据：`Cargo.toml` 的 `web-sys` 已启用 `WebSocket`、`Request`/`Response`、`HtmlInputElement`、`Crypto`/`SubtleCrypto`、`Blob`/`Url` 等特性，`wasm-bindgen-futures` 已就位；所有 stub（`search_text`/`show_dialog`/`http_post`/`undo`/`open_file_back` 等）均为纯占位、底层 Rust 代码尚未编写。
+> 结论先行：**从 Rust 语言与 WASM 生态角度，剩余项没有任何实现阻塞点。** 卡点只有两类：
+> 1. **外部信任/集成基础设施**（真实 CA 私钥托管、UKey 本机代理协议、TSA / DCS 服务端）——与语言无关；
+> 2. **工程量**（OFD 高保真渲染、完整 PDF↔OFD 转换、骑缝章与关键字落章）——不是不可行，是大。
+>
+> 依据：`Cargo.toml` 已启用 `WebSocket`/`Request`/`Response`/`HtmlInputElement`/`Blob`/`Url` 等 `web-sys` 特性，`wasm-bindgen-futures` 就位；`rsa`、`libsm`、`lopdf`、`pdfium-render`、`quick-xml`、`zip`、`x509-parser` 均已引入并实际使用。
 
 ---
 
-## 一、WASM 环境的真实约束（唯一算“环境级”的限制）
-
-这些是所有浏览器 WASM 程序共有的，不是本项目特有的“Rust 阻塞”，但决定了**实现方式**：
+## 一、WASM 环境的真实约束（环境级限制，非 Rust 问题）
 
 | 约束 | 说明 | 对本项目的影响 | 是否阻塞 |
 |---|---|---|---|
-| 无直接系统资源 | WASM 内没有文件系统、没有原始 TCP、不能起本地进程 | 一切硬件/文件交互必须走浏览器 API（WebSocket 到 localhost 代理、File/Blob、fetch） | 否（已有 web-sys 能力） |
-| WebCrypto 不支持国密 | `SubtleCrypto` 只有 RSA/ECDSA/AES 等标准算法，**没有 SM2/SM3/SM4** | 国密签名/摘要必须留在 Rust（`libsm` 已实现）——这恰恰是选 Rust 的理由，不是阻塞 | 否（已规避） |
-| 只能异步 | WASM 不能阻塞主线程；网络/文件必须 async | 已用 `wasm-bindgen-futures`，写 async 函数即可 | 否 |
-| 体积 | 加 `rsa`/`fontdue` 等会增加 wasm 体积 | 工程已用 `opt-level="s"` + `lto`；增量可控 | 否 |
-
-**推论**：Rust 在这里不是瓶颈，反而因为 `libsm`（国密）、`lopdf`、`pdfium-render`、`quick-xml`、`zip`、`x509-parser` 等纯 Rust 库的成熟，是**最顺手的选择**。
+| 无系统资源 | WASM 内无文件系统、无原始 TCP、不能起本地进程 | 硬件/文件交互必须走浏览器 API（WebSocket 到 localhost 代理、File/Blob、fetch） | 否（已全部走通） |
+| WebCrypto 不支持国密 | `SubtleCrypto` 只有 RSA/ECDSA/AES，**没有 SM2/SM3/SM4** | 国密必须留在 Rust（`libsm` 已实现）——这正是选 Rust 的理由 | 否（已规避） |
+| 只能异步 | 不能阻塞主线程，网络/文件必须 async | 已用 `wasm-bindgen-futures`，`load_file`/`save_to`/`http_post`/`cloud_sign` 均为 async | 否（已落地） |
+| 体积敏感 | 加依赖会增大 wasm | 已用 `opt-level="s"` + `lto` + `codegen-units=1`，当前产物 2.44 MB | 否（可控） |
+| `ccall` 未导出函数会毒化运行时 | Emscripten `getCFunc` 找不到函数即 `abort()`，`ABORT` 置位后整页 PDFium 永久失效 | 调用 PDFium 前必须 `typeof mod['_FPDF_Xxx'] === 'function'` 守卫 | 已踩坑并修复 |
 
 ---
 
-## 二、逐功能可行性与阻塞点明细
+## 二、已落地项（原清单更正）
 
-> 可行性评级：极高 / 高 / 中高 / 中 / 低。
-> “阻塞点”专指**用 Rust 在 WASM 里写不出来/极难写**的因素；若写得出但需外部配合，归为“外部依赖”而非“阻塞”。
+以下原为"MOCK/未实现"，现已是真实代码路径，**不再需要可行性分析**：
 
-### 2.1 信任链：`REPLACE_WITH_REAL_CERT`（证书/密钥）
-- **现状**：`crypto.rs:28/32` 两个 base64 假证书；`ses.rs:65-78` 四个 `include_bytes!` 假 DER；SM2 密钥运行时随机生成（`crypto.rs:101`）。
-- **Rust 阻塞点**：**无。** 证书 = DER 字节（已有 MOCK DER 容器）；真实证书只要换成真 DER 即可，无需改任何算法代码。`x509-parser` 已能解析。
-- **可行性：极高。** 纯数据/配置替换 + 少量加载逻辑。
-- **真正的 gate（非 Rust）**：私钥“存在哪、谁授权”。可选三方案：① 私钥永远在后端/云签服务（WASM 只拿签名结果）；② 私钥在 UKey/HSM（走 §2.3）；③ 私钥经 WebCrypto 注入（但 WebCrypto **无 SM2**，故国密必须走 Rust + 真实密钥注入）。**这是安全/架构决策，不是 Rust 能不能的问题。**
+| 原编号 | 功能 | 现状 | 证据 |
+|---|---|---|---|
+| 2.2 | 云签服务 | ✅ 真实 `fetch` POST JSON | `sign.rs:337` `cloud_sign_http`，`lib.rs:1603` |
+| 2.3 | UKey 硬件代理 | ⚠️ 真实 WebSocket，未连接回退 MOCK | `ukey.rs:82`/`122`/`215` |
+| 2.5 | RSA 真签名 | ✅ `rsa` crate PKCS#1 v1.5 + SHA256 | `crypto.rs:262` |
+| 2.6 | 文本搜索 | ✅ PDF + OFD 双实现，含命中矩形 | `engine.rs:814`、`render.rs:45` |
+| 2.7 | 文件对话框 | ✅ `HtmlInputElement` + Blob 下载 | `lib.rs:835` |
+| 2.8 | HTTP 上传 | ✅ `fetch` + `FormData` multipart | `lib.rs:1128` |
+| 2.9 | 撤销/重做 | ⚠️ `SealOp` 命令栈（仅落章/删章） | `engine.rs:1095` |
+| 2.11 | 大纲/书签 | ✅ `lopdf::get_toc()` + `Outline.xml` | `engine.rs:769`、`ofd_parser.rs:1233` |
+| 2.14 | PDF 页数扫描 | ✅ 主路径改 `lopdf::get_pages()` | `engine.rs:85` |
+| 2.16 | 签名时间硬编码 | ✅ JS 注入 epoch 毫秒 | `lib.rs:1588`、`ses.rs:145` |
 
-### 2.2 云签服务：`REPLACE_WITH_REAL_SIGN_SERVICE`
-- **现状**：`sign.rs:278` `cloud_sign` 直接返回 `MOCK_SN_*` 假响应，未发起真实请求。
-- **Rust 阻塞点**：**无。** `web-sys` 的 `Request`/`Response`/`Headers`（已在 `Cargo.toml:29-32` 启用）+ `wasm-bindgen-futures` 即可发异步 fetch。
-- **可行性：高。** 约一个模块：拼 JSON → fetch → 解析签名结果。
-- **外部依赖**：后端 `/local/sign/sealSign`（或等价）接口的**请求/响应契约** + 浏览器 CORS/同源策略（通常由后端代理解决）。
+**同时新增的、原清单未列的能力**：验签体系（`pdf_verify.rs` 摘要 + RSA + 证书有效期）、信任锚与证书链（`trust.rs` + `build.rs` 编译期嵌入）、签章右键菜单与验证/属性弹框（`seal_menu.rs`，DOM 全部由 Rust 构建）、查找弹框（`search_ui.rs`）、命中测试与选中红框（`engine.rs:664`）。
 
-### 2.3 UKey 硬件代理：`REPLACE_WITH_REAL_UKEY_PROXY`
-- **现状**：`ukey.rs` 全模块返回假数据（设备状态永远正常、印章列表硬编码、签名用本地假 SM2）。无任何 WebSocket 建连。
-- **Rust 阻塞点**：**无客户端阻塞。** `web-sys` 的 `WebSocket`/`MessageEvent`/`BinaryType`（已在 `Cargo.toml:34-36` 启用），连 `ws://127.0.0.1:18080` 完全可行。
-- **可行性：高（客户端）/ 受限于外部。** 写 WebSocket 客户端很直接；
-- **真正的 gate（非 Rust）**：① 用户本机必须装有**原厂 UKey 本地代理程序**（Rust 无法凭空提供）；② 该代理的**二进制通信协议是私有/未文档化的**——需要原 C++ 引擎的 UKey 协议资料复用。这部分是“外部依赖 + 协议逆向/对接”，不是 Rust 语言难关。
+---
 
-### 2.4 手机盾 / 移动签名
-- **现状**：无模块，仅 `types.rs` 有 `SignMode::Mobile` 枚举。
-- **Rust 阻塞点**：**无。** 本质是“轮询后端签名状态 + 前端展示二维码”，与 §2.2 同类。
-- **可行性：高。**
-- **外部依赖**：移动签名后端编排服务（下发待签数据、推送、回传签名）。
+## 三、仍未落地项的可行性
 
-### 2.5 RSA 真实签名（修复 `crypto.rs:234` 假实现）
-- **现状**：`rsa_sign` 仅把 SHA256 摘要塞进 256 字节数组，非真实私钥签名。
-- **Rust 阻塞点**：**无。** 加一个纯 Rust 的 `rsa` crate（RustCrypto，WASM 兼容，无原生依赖），实现 PKCS#1v1.5/PSS + SHA256，约 50 行。SHA256 已就绪（`crypto.rs:53`）。
-- **可行性：极高。**
+### 3.1 真实证书与私钥注入（原 §2.1，现转为配置工作）
+- **现状**：`ses.rs` 的 `cert_der()`/`privkey_der()` 仍指向 `mock_data/*.der`；SM2 默认密钥在 `crypto.rs` 首次调用时随机生成（`OnceLock`），每次刷新页面都变。
+- **已具备的注入入口**：`ses.rs:110` `set_sign_cert(alg, cert_b64, key_b64)` 会把证书/私钥写入 `CERT_OVERRIDE`/`KEY_OVERRIDE`，且 SM2 会同步 `crypto::set_sm2_keypair`。`cert_der_resolved`/`privkey_der_resolved` 优先取注入值。
+- **Rust 阻塞点**：**无。** 纯配置替换。
+- **可行性：极高（已具备入口，只差真实素材）。**
+- **真正的 gate（非 Rust）**：私钥"存在哪、谁授权"。三选一：① 私钥永在后端/云签服务（WASM 只拿签名结果，最推荐）；② 私钥在 UKey/HSM（走 §3.2）；③ 私钥注入 WASM（仅离线/内网场景可接受）。
 
-### 2.6 文本搜索 `search_text`（`lib.rs:712` 返回 `"0"`）
-- **现状**：纯占位。
-- **Rust 阻塞点**：**无。**
-- **可行性：高（OFD 易 / PDF 中）。**
-  - OFD：文本对象已在 `ofd_parser.rs` 解析出（`OfdTextItem.text`），搜索即字符串匹配，**几乎零成本**。
-  - PDF：`lopdf` 可读取内容流，但需结合 CMap/ToUnicode 把字符码还原成真实 Unicode——本项目 `font_embed.rs` 已写过完整的 ToUnicode/CMap 解析逻辑，可直接复用，**中等工作量**，无技术阻塞。
+### 3.2 SM2 签名值验签（P0，当前最大缺口）
+- **现状**：`pdf_verify.rs:340-345` 中 `signature_checked` 仅对 `OID_SHA1`/`OID_SHA256` 置 true，遇 SM2/ECDSA 直接标"未校验"并写入 `error`；`verify_gm`（`:471`）也只做 SM3 摘要比对，`signature_checked = false`。
+- **Rust 阻塞点**：**无。** `crypto::sm2_verify`（`crypto.rs:187`）已用 `libsm` 实现并通过自测；只缺"从证书 SPKI 提取 SM2 公钥 → 对 `signedAttrs`（或内容）验签 → 回填 `signature_ok`"这段接线。
+- **可行性：高。** 约 50–80 行，主要在 `verify_standard` 里加一条 SM3 分支，并在 `verify_gm` 里定位签名值字段。
 
-### 2.7 文件对话框 `show_dialog`（`lib.rs:698` 返回 `None`）
-- **现状**：占位 + `FIXME`。
-- **Rust 阻塞点**：**无。** 打开用 `HtmlInputElement`（`type=file`，已启用）触发系统选择；保存用 `Blob`+`Url` 创建下载。
+### 3.3 骑缝章（跨页分割）
+- **现状**：`seal.rs:55` 遇 `AUTO_ADD:` 前缀直接 `Err("关键字自动落章需先搜索关键字位置")`；`types.rs` 有 `SealMode::Seam` 枚举但无实现。
+- **Rust 阻塞点**：**无。** 思路明确：按页数把印章图像按页切分（每页取 1/N 竖条），逐页 `add_seal` 落在页边同一 y 处，落章用现有 `embed_seals_to_pdf`/`embed_seals_to_ofd` 即可。
+- **工程量点**：切图需要图像裁剪。当前 `render.rs` 用 Canvas 处理图像，可复用 `CanvasRenderingContext2d` 做裁剪；或引入纯 Rust 的 `image` crate（WASM 兼容）直接切字节。
 - **可行性：高。**
 
-### 2.8 HTTP 上传 `http_init/add_post_*/http_post`（`lib.rs:825-846`）
-- **现状**：全部空实现，`http_post` 返回 `None`。
-- **Rust 阻塞点**：**无。** `fetch` + `FormData` + `Blob`（均已启用）即可构造 multipart 上传。
-- **可行性：高。** 需把 `http_add_post_curr_file` 里暂存当前文档字节（已有 `engine.state.raw_data`）。
-- **外部依赖**：上传目标服务的 CORS 策略。
+### 3.4 关键字自动落章
+- **现状**：同 `seal.rs:55`，未实现。
+- **Rust 阻塞点**：**无。** `engine.rs:900` `search_compute` 已能算出命中矩形（PDF 走 PDFium 精确矩形，OFD 按文本项位置估算），把结果喂给 `add_seal` 即可。
+- **可行性：高。** 纯组装现有能力。
 
-### 2.9 撤销/重做 `can_undo/undo/can_redo/redo`（`lib.rs:852-871`）
-- **现状**：全返回 `0`/`"0"`。
-- **Rust 阻塞点**：**无。** 纯状态管理：命令栈（记录每次落章/删章操作）或文档快照（`lopdf::Document` 可 clone，印章操作也可重放）。
-- **可行性：高。** 设计选择问题（快照 vs 命令模式），非技术阻塞。
-
-### 2.10 后台文件操作 `open_file_back/save_to_back/close_file_back/get_file_info`（`lib.rs:798-819`）
-- **现状**：占位，注释写明“用于格式转换”。
-- **Rust 阻塞点**：**取决于定义。** 若指“调用本机/服务端文件存储”，则属于后端能力；若仅指本地文件读写/句柄，浏览器 `File`/`Blob` 已够。
-- **可行性：中（若纯本地则高）。**
-- **外部依赖**：若对接原引擎的“后台文件服务”，需其接口契约。
-
-### 2.11 文档大纲/书签 `get_next_note`（`engine.rs:558` 返回 `None`）
-- **现状**：占位。
-- **Rust 阻塞点**：**无。** PDF 大纲需手动遍历 `/Outlines`（`lopdf` 无高级 API，但 `get_object` 足够）；OFD 大纲在 `Document.xml`，`ofd_parser.rs` 的 XML 解析可直接扩展。
+### 3.5 撤销范围扩展
+- **现状**：`SealOp` 只有 `Add`/`Delete` 两种。
+- **Rust 阻塞点**：**无。** 加 `Move`/`Modify` 变体即可，命令栈结构已就绪。
 - **可行性：高。**
 
-### 2.12 DCS 格式转换后端（PDF↔OFD）
-- **现状**：无配置、无调用（原引擎 `reader_config.ini [convert]` 指向 `47.94.147.6:8085/DCS`）。
-- **Rust 阻塞点**：**客户端无阻塞**——WASM 侧只是发请求拿转换后文件（与 §2.2 同类）。
-- **可行性：客户端高 / 完整转换器工程量极大。**
-- **外部依赖 + 工程量**：真正的 PDF↔OFD 双向转换是一个**完整的文档渲染+模型重建系统**，即使全用 Rust（已有 `lopdf`/`pdfium-render`/`quick-xml`/`zip` 全部基元）也需数月级工程量。**务实建议：转换服务放后端（独立微服务），WASM 只做客户端调用，不要在浏览器里重写转换器。**
+### 3.6 后台文件通道 `open_file_back` 等（原 §2.10）
+- **现状**：`lib.rs:1068-1087` 四个函数返回固定值（`1`/`0`）。
+- **Rust 阻塞点**：**取决于语义。** 若指"浏览器内虚拟句柄 + 内存文档"，用 `thread_local` 存文档表即可，无阻塞；若指"对接服务端文件服务/IndexedDB 持久化"，属后端或存储能力。
+- **可行性：中（纯本地高）。**
+- **外部依赖**：如果前端"格式转换"链路要用，需明确接口契约。
 
-### 2.13 TSA 时间戳 / LTV / PAdES
-- **现状**：未实现；签名时间硬编码（`ses.rs:493` 永远 `2026-07-10`）。
-- **Rust 阻塞点**：**无。** 需扩展 `der.rs`（已有 SEQUENCE/SET/OID/UTCTime）编码 RFC 3161 `TimeStampToken`，并对 TSA 发 HTTP 请求（`web-sys` 已支持）。证书链校验可复用 `x509-parser`。
-- **可行性：中高。** 比基础签名复杂，但所有 ASN.1 基元已具备。
+### 3.7 手机盾 / 移动签名（原 §2.4）
+- **现状**：仅 `types.rs` 的 `SignMode::Mobile` 枚举。
+- **Rust 阻塞点**：**无。** 本质是"生成二维码 + 轮询后端签名状态"，与云签同类。
+- **可行性：高（客户端）。**
+- **外部依赖**：移动签名后端编排服务。
+
+### 3.8 TSA 时间戳 / LTV / PAdES（原 §2.13）
+- **现状**：未实现。签名时间已可注入真实值，但无 TSA token。
+- **Rust 阻塞点**：**无。** `der.rs` 已有 SEQUENCE/SET/OID/OCTET STRING/UTCTime 等基元，可编码 RFC 3161 `TimeStampToken`；TSA 请求用 `fetch`；签名值验签可复用 `rsa` crate。
+- **可行性：中高。** 比基础签名复杂，基元齐备。
 - **外部依赖**：TSA 服务端端点。
 
-### 2.14 PDF 页数文本扫描脆弱（`engine.rs:72`）
-- **现状**：用 `/Count` 文本扫描 + `/Type /Page` 统计兜底，对压缩/线性化/加密 PDF 易误判。
-- **Rust 阻塞点**：**无。** 页面尺寸提取已用 `lopdf`（`engine.rs:127`），**把页数也改用 `lopdf::Document::get_pages()` 即可**，与现有宽度/高度路径一致。
-- **可行性：极高（纯重构）。**
+### 3.9 OFD 渲染保真度（原 §2.15）
+- **现状**：`render.rs:563` 用 CSS 字体栈（`sans-serif` 等）而非 OFD 内嵌字体，缺字距/微调/图层/模板。
+- **Rust 阻塞点**：**无。** 可选 `fontdue`/`ab_glyph` 光栅化 + `ttf-parser` 解析 + `putImageData` 绘制；OFD ZIP 内字体已被 `ofd_parser` 收集。
+- **可行性：中高（工程量）。** 单字形绘制不难，难在精确排版与 OFD 度量对齐。
+- **外部依赖**：无（纯前端）。
 
-### 2.15 OFD 渲染保真度（CSS 字体栈 → 内嵌字体）
-- **现状**：`render.rs:472` 用 CSS 字体栈（`sans-serif` 等）而非 OFD 内嵌字体，缺字距/微调/图层/模板，复杂版式会走形。
-- **Rust 阻塞点**：**无。** Rust 有纯 Rust、WASM 兼容的字形库：`fontdue` / `ab_glyph`（字形光栅化）、`ttf-parser`（字体解析）、`resvg`/`tiny-skia`（矢量绘制）。OFD ZIP 内字体文件已被 `ofd_parser` 收集（`public_images`/`fonts`），可解析后光栅，再用 `CanvasRenderingContext2d.putImageData` 或 `Path2D` 绘制。
-- **可行性：中高（工程量）。** 单字形绘制不难，难点在精确文本排版（字距、竖排、复杂脚本、与 OFD 度量对齐）。
-- **外部依赖**：无（纯前端工作量）。
-
-### 2.16 签名时间硬编码（`ses.rs:493` `current_time_tuple`）
-- **现状**：永远返回 `(2026,7,10,16,30,0)`。
-- **Rust 阻塞点**：**无。** 经 `js-sys`/`web-sys` 的 `Date` 取真实时间注入即可（甚至现有 `set_value_ex` 流程里加一个 JS 时间参数）。
-- **可行性：极高。**
+### 3.10 DCS 格式转换（原 §2.12）
+- **现状**：无配置、无调用。
+- **Rust 阻塞点**：**客户端无。** WASM 侧只是发请求拿转换后文件。
+- **可行性：客户端高 / 完整转换器工程量极大。**
+- **建议**：转换服务放后端（独立微服务），WASM 只做客户端调用，不要在浏览器里重写转换器。
 
 ---
 
-## 三、汇总表
+## 四、汇总表（仅列仍未落地项）
 
-| # | 功能 | Rust 语言阻塞点 | 可行性 | 主要外部依赖 / 工程量 |
+| # | 功能 | Rust 阻塞点 | 可行性 | 主要外部依赖 / 工作量 |
 |---|---|---|---|---|
-| 1 | 真实证书/密钥 | 无 | 极高 | CA 证书、密钥托管策略 |
-| 2 | 云签服务 | 无 | 高 | 后端签名契约 + CORS |
-| 3 | UKey 代理 | 无（客户端） | 高 | 本机 UKey 代理 + 私有协议 |
-| 4 | 手机盾 | 无 | 高 | 移动签名后端 |
-| 5 | RSA 真签名 | 无 | 极高 | 加 `rsa` crate |
-| 6 | 文本搜索 | 无 | 高（OFD易/PDF中） | 复用 font_embed 的 CMap 逻辑 |
-| 7 | 文件对话框 | 无 | 高 | — |
-| 8 | HTTP 上传 | 无 | 高 | 上传目标 CORS |
-| 9 | 撤销/重做 | 无 | 高 | 仅设计选择 |
-| 10 | 后台文件操作 | 视定义 | 中（纯本地高） | 后端文件服务契约 |
-| 11 | 大纲/书签 | 无 | 高 | — |
-| 12 | DCS 格式转换 | 客户端无 | 客户端高/完整转换器极大 | DCS 服务端（建议后端化） |
-| 13 | TSA/LTV/PAdES | 无 | 中高 | TSA 服务端 |
-| 14 | PDF 页数扫描脆弱 | 无 | 极高（重构） | 改用 lopdf |
-| 15 | OFD 渲染保真 | 无 | 中高（工程量） | fontdue/ab_glyph 等纯 Rust 库 |
-| 16 | 签名时间硬编码 | 无 | 极高 | JS 注入时间 |
+| 1 | 真实证书/私钥注入 | 无（入口已有） | 极高 | CA 证书素材 + 私钥托管策略 |
+| 2 | **SM2 签名值验签** | 无 | 高 | 50–80 行接线，`sm2_verify` 已就绪 |
+| 3 | 骑缝章 | 无 | 高 | 图像切分 + 逐页落章 |
+| 4 | 关键字自动落章 | 无 | 高 | 复用 `search_compute` 命中矩形 |
+| 5 | 撤销范围扩展 | 无 | 高 | 加 `Move`/`Modify` 命令变体 |
+| 6 | 后台文件通道 | 视语义 | 中（纯本地高） | 后端契约 或 内存句柄表 |
+| 7 | 手机盾 | 无 | 高（客户端） | 移动签名后端 |
+| 8 | TSA/LTV/PAdES | 无 | 中高 | TSA 服务端 |
+| 9 | OFD 渲染保真 | 无 | 中高（工程量） | fontdue/ab_glyph 等 |
+| 10 | DCS 格式转换 | 客户端无 | 客户端高/转换器极大 | 建议后端化 |
 
 ---
 
-## 四、最终判断与建议
+## 五、最终判断
 
-**1. 阻塞点结论**：**Rust/WASM 层面零阻塞。** 16 项中 11 项“可行性=极高/高”且无需任何新依赖；5 项（UKey 代理、手机盾、DCS 转换、TSA、OFD 保真）也都能用 Rust 写出，只是分别受“外部本机代理/后端服务”或“工程量”制约——这些制约与语言无关。
+**1. 阻塞点结论**：**Rust/WASM 层面仍然零阻塞。** 剩余 10 项里 5 项"可行性=高/极高"且几乎无新依赖；另 5 项也都能写，只是受"外部服务/本机代理"或"工程量"制约。
 
-**2. 真正要解决的不是“Rust 能不能”，而是“信任链与外围系统怎么接”**：P0 的证书/云签/UKey 三项，工作重心在**后端服务、CA 体系、本机代理协议对接**，Rust 侧只是把目前已占位的 stub 接上真实调用。
+**2. 真正的硬门槛只有一处**：**SM2 签名值验签 + 真实证书替换**。这两件不做，产物就是"结构合法但不可被第三方信任"的演示章；做完，签章链路才算闭环。二者都是小工作量（配置 + 约百行算法接线），不是架构问题。
 
-**3. 顺手程度印证选型正确**：国密（libsm）、PDF（lopdf/pdfium-render）、OFD（quick-xml/zip）、X.509（x509-parser）、DER（自研 der.rs）全部是成熟纯 Rust 库；唯一 WebCrypto 缺失国密反而是 Rust 必须扛起来的部分，且已落地。
+**3. 建议落地顺序**：
+- **先做 §3.1 + §3.2（P0）**——一次性把"签名可被验真"打通，这是所有对外场景的前提。
+- **再补 §3.3 + §3.4**——骑缝章与关键字落章，业务体验缺口最明显。
+- **然后 §3.5 + §3.6**——撤销完整度与后台通道。
+- **最后按需 §3.7–§3.10**——移动签名、TSA、OFD 保真、DCS 转换。
 
-**4. 建议落地顺序**（与 `feature-status.md` §五一致，但强调“可行性”视角）：
-- 先啃 **§2.14、§2.16、§2.5、§2.9、§2.11、§2.7、§2.8**（极高/高可行性、无外部依赖）→ 快速把“看起来能用的原型”变成“功能完整的原型”。
-- 再攻 **§2.1、§2.2**（信任链 + 云签）→ 决定签名是否可被监管认可，**这一步才是上线硬门槛**，但 Rust 工作量小、外部对接大。
-- 最后按业务优先级补 **§2.3/§2.4（UKey/手机盾）、§2.13（TSA）、§2.15（OFD 保真）、§2.12（转换放后端）**。
+**4. 选型已被验证**：国密（`libsm`）、PDF（`lopdf`/`pdfium-render`）、OFD（`quick-xml`/`zip`）、X.509（`x509-parser`）、DER（自研 `der.rs`）、RSA（`rsa` crate）全部成熟纯 Rust 库且已实际使用；WebCrypto 缺国密反而是 Rust 必须扛起、且已扛住的部分。

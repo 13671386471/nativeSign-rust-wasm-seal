@@ -1,29 +1,42 @@
 //! 点聚版式文档签章引擎 — Rust WASM 重构版
 //!
-//! 提供与原始 OFD_Plugin 兼容的 JavaScript API
+//! 提供与原始 OFD_Plugin 兼容的 JavaScript API（98 个 `#[wasm_bindgen]` 导出）。
 //!
 //! ============================================================
-//! ⚠️ 重要说明 — 假数据使用标记
+//! 实现状态总览（2026-12-09 核对）
 //! ============================================================
 //!
-//! 以下位置使用了模拟数据，生产部署前需要替换：
+//! 已为真实实现：
+//! - engine.rs   — PDF 页数（lopdf 页树）/尺寸（MediaBox）、OFD ZIP+XML 解析、
+//!                 签名域解析（x509-parser 解证书）、文本搜索、大纲（/Outlines + Outline.xml）、
+//!                 命中测试、撤销重做（SealOp 命令栈）
+//! - render.rs   — PDFium 位图渲染 + OFD Canvas2D 矢量渲染
+//! - seal.rs     — PDF 嵌章（XObject + Form + Widget + AcroForm），两遍迭代算 ByteRange
+//! - ofd_sign.rs — OFD 嵌章（Sign_N.xml / Seal.esl / SignedValue.dat）
+//! - crypto.rs   — SM2/SM3/SM4（libsm）、RSA PKCS#1 v1.5 + SHA256（rsa crate）、SHA/MD5
+//! - ses.rs / pkcs7.rs / der.rs — SES（GM/T 0031）与 PKCS#7 结构，真调签名算法
+//! - pdf_verify.rs — 验签：摘要 + RSA PKCS#1v1.5 + 证书有效期 + 信任链
+//! - trust.rs    — 信任锚（编译期 certs/trust + 运行期 AddTrustAnchor）
+//! - search_ui.rs / seal_menu.rs — 查找弹框、印章右键菜单、验证/属性弹框（DOM 由 Rust 构建）
+//! - sign.rs     — 云签真实 HTTP（cloud_sign_http）
+//! - ukey.rs     — UKey 真实 WebSocket 请求/响应
 //!
-//! 1. FIXME: REPLACE_WITH_REAL_CERT
-//!    crypto.rs — MOCK_RSA_CERT, MOCK_SM2_CERT 证书公钥 (仅用于 API 返回值)
-//!    crypto.rs — SM2 密钥对在首次使用时由 libsm 随机生成 (非持久化)
-//!    注意: SM2/SM3/SM4 算法本身已使用 libsm crate 的真实实现
+//! ============================================================
+//! ⚠️ 生产部署前必须处理（P0）
+//! ============================================================
 //!
-//! 2. FIXME: REPLACE_WITH_REAL_SIGN_SERVICE
-//!    sign.rs — cloud_sign() 云签 HTTP 服务调用
+//! 1. 真实证书与私钥 — `ses.rs` 的 cert_der()/privkey_der() 仍指向 mock_data/*.der；
+//!    SM2 默认密钥由 crypto.rs 首次调用随机生成（OnceLock），每次加载都不同。
+//!    通过 `set_sign_cert(alg, cert_b64, key_b64)` 注入真实 CA 证书 + PKCS#8 私钥，
+//!    或改为不持私钥、全部走云签（set_cloud_sign_url）／UKey（set_ukey_ws_url）。
+//! 2. SM2 签名值验签 — `pdf_verify.rs` 目前仅对 SHA1/SHA256-RSA 做签名校验，
+//!    国密容器（verify_gm）只比对 SM3 摘要，不验 SM2 签名值。
+//! 3. get_ses_info 返回的 certSubject/certIssuer/certSN 仍取自 get_mock_cert_*，
+//!    注入真实证书后不会反映，应改为从注入证书或所落章的 PKCS#7 解析。
 //!
-//! 3. FIXME: REPLACE_WITH_REAL_UKEY_PROXY
-//!    ukey.rs — UKey WebSocket 代理通信
-//!
-//! 4. FIXME: REPLACE_WITH_REAL_DOC_ENGINE
-//!    engine.rs — PDF/OFD 完整解析与签章结构体构造
-//!
-//! 5. FIXME: REPLACE_WITH_REAL_RENDER
-//!    render.rs — 文档完整渲染 (当前仅占位显示)
+//! 未实现：骑缝章、关键字自动落章、手机盾、TSA/LTV/PAdES、DCS 格式转换、
+//!         后台文件通道（open_file_back 等仍返回固定值）。
+//! 详见 docs/feature-status.md。
 //! ============================================================
 
 mod types;
