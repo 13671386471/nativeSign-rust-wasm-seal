@@ -1,10 +1,17 @@
-//! 自定义字体提供器 — 为 PDFium WASM 提供中文字体数据
+//! 中文字体注册表 — 存放供 font_embed 取用的中文字体字节
 //!
-//! PDFium WASM 不内置字体提供器，CID 中文字体（如 STSong-Light）无法渲染。
-//! 此模块通过 JS → Rust 注册机制，让浏览器端 fetch 字体文件后注入 WASM，
-//! 然后实现 PdfiumCustomFontProvider trait 将字体数据提供给 PDFium。
+//! 定位：**只是字体字节的仓库**，不做任何 PDFium 交互。
+//!
+//! PDF 里「未内嵌轮廓」的 CJK 字体需要一份可用的字体文件作为替代轮廓。
+//! 浏览器端取回字体文件后经 `register_font()` 存入本注册表，
+//! 由 `font_embed` 在 load_file 阶段取出并**真正嵌进 PDF 本身**
+//! （重写 FontFile2 + /W 字宽表），之后 PDFium 按常规内嵌字体渲染。
+//!
+//! 曾经的 `ChineseFontProvider`（实现 PdfiumCustomFontProvider trait，让 PDFium
+//! 在缺字体时回调取字节）已删除：pdfium-render 会把本 wasm 模块的函数指针交给
+//! PDFium 的 FPDF_SetSystemFontInfo，但 PDFium 运行在独立 wasm 模块中，
+//! 跨模块 call_indirect 会 trap，该实现从未生效。
 
-use pdfium_render::prelude::*;
 use wasm_bindgen::prelude::*;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -121,147 +128,4 @@ pub fn get_registered_font(name: &str) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-/// 将 PdfFontCharacterSet 转为可读字符串（该枚举不实现 Debug）
-fn charset_to_str(cs: &PdfFontCharacterSet) -> &'static str {
-    match cs {
-        PdfFontCharacterSet::Ansi => "Ansi",
-        PdfFontCharacterSet::Default => "Default",
-        PdfFontCharacterSet::Symbol => "Symbol",
-        PdfFontCharacterSet::ChineseGb2312 => "ChineseGB2312",
-        PdfFontCharacterSet::ChineseBig5 => "ChineseBig5",
-        PdfFontCharacterSet::JapaneseShiftJis => "JapaneseShiftJIS",
-        PdfFontCharacterSet::KoreanHangul => "KoreanHangul",
-        PdfFontCharacterSet::Greek => "Greek",
-        PdfFontCharacterSet::Vietnamese => "Vietnamese",
-        PdfFontCharacterSet::Hebrew => "Hebrew",
-        PdfFontCharacterSet::Arabic => "Arabic",
-        PdfFontCharacterSet::Cyrillic => "Cyrillic",
-        PdfFontCharacterSet::Thai => "Thai",
-        PdfFontCharacterSet::EasternEuropean => "EasternEuropean",
-    }
-}
-
-/// 将 PdfFontWeight 转为可读字符串
-fn weight_to_str(w: &PdfFontWeight) -> String {
-    match w {
-        PdfFontWeight::Weight100 => "100".to_string(),
-        PdfFontWeight::Weight200 => "200".to_string(),
-        PdfFontWeight::Weight300 => "300".to_string(),
-        PdfFontWeight::Weight400Normal => "400(Normal)".to_string(),
-        PdfFontWeight::Weight500 => "500".to_string(),
-        PdfFontWeight::Weight600 => "600".to_string(),
-        PdfFontWeight::Weight700Bold => "700(Bold)".to_string(),
-        PdfFontWeight::Weight800 => "800".to_string(),
-        PdfFontWeight::Weight900 => "900".to_string(),
-        PdfFontWeight::Custom(v) => format!("Custom({})", v),
-    }
-}
-
-// ============================================================
-// ChineseFontProvider — PdfiumCustomFontProvider 实现
-// ============================================================
-
-pub struct ChineseFontProvider {
-    /// 自增 ID 用于给每个字体分配唯一 handle
-    next_id: PdfiumCustomFontHandle,
-}
-
-impl ChineseFontProvider {
-    pub fn new() -> Self {
-        Self { next_id: 1 }
-    }
-}
-
-impl PdfiumCustomFontProvider for ChineseFontProvider {
-    fn provide(
-        &mut self,
-        request: PdfiumCustomFontProviderRequest,
-    ) -> Option<PdfiumCustomFontProviderResponse> {
-        web_sys::console::log_1(&format!(
-            "[font_provider] PDFium 请求字体: face={} charset={} weight={} italic={} fixed={} serif={} cursive={}",
-            request.font_face,
-            charset_to_str(&request.character_set),
-            weight_to_str(&request.weight),
-            request.is_italic,
-            request.is_fixed_pitch,
-            request.is_serif,
-            request.is_cursive,
-        ).into());
-
-        let registry = FONT_REGISTRY.lock().ok()?;
-
-        // 1. 先尝试精确匹配注册的字体
-        let lower_face = request.font_face.to_lowercase();
-
-        if let Some(data) = registry.get(&lower_face) {
-            let id = self.next_id;
-            self.next_id += 1;
-            web_sys::console::log_1(&format!(
-                "[font_provider] 精确匹配: face={} → '{}' ({}KB)",
-                request.font_face, lower_face, data.len() / 1024
-            ).into());
-            return Some(PdfiumCustomFontProviderResponse {
-                id,
-                font_face: request.font_face.clone(),
-                character_set: request.character_set,
-                data: data.clone(),
-            });
-        }
-
-        // 2. 尝试映射到替代字体名
-        let mapped_name = map_font_name(&request.font_face);
-        if let Some(ref alias) = mapped_name {
-            if let Some(data) = registry.get(alias) {
-                let id = self.next_id;
-                self.next_id += 1;
-                web_sys::console::log_1(&format!(
-                    "[font_provider] 映射匹配: face={} → '{}' ({}KB)",
-                    request.font_face, alias, data.len() / 1024
-                ).into());
-                return Some(PdfiumCustomFontProviderResponse {
-                    id,
-                    font_face: request.font_face.clone(),
-                    character_set: request.character_set,
-                    data: data.clone(),
-                });
-            }
-        }
-
-        // 3. 如果是 CJK 字符集，尝试任意已注册字体
-        let is_cjk = matches!(
-            request.character_set,
-            PdfFontCharacterSet::ChineseGb2312
-            | PdfFontCharacterSet::ChineseBig5
-            | PdfFontCharacterSet::JapaneseShiftJis
-            | PdfFontCharacterSet::KoreanHangul
-        );
-
-        if is_cjk {
-            for (key, data) in registry.iter() {
-                let id = self.next_id;
-                self.next_id += 1;
-                web_sys::console::log_1(&format!(
-                    "[font_provider] CJK 兜底: face={} → '{}' ({}KB)",
-                    request.font_face, key, data.len() / 1024
-                ).into());
-                return Some(PdfiumCustomFontProviderResponse {
-                    id,
-                    font_face: request.font_face.clone(),
-                    character_set: request.character_set,
-                    data: data.clone(),
-                });
-            }
-        }
-
-        // 4. 没有匹配的字体
-        web_sys::console::warn_1(&format!(
-            "[font_provider] 无匹配字体: face={} charset={}",
-            request.font_face,
-            charset_to_str(&request.character_set),
-        ).into());
-
-        None
-    }
 }

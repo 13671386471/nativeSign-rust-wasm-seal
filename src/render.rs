@@ -22,14 +22,16 @@ static PDFIUM_INIT: std::sync::Once = std::sync::Once::new();
 fn get_pdfium() -> Result<&'static Pdfium, JsValue> {
     unsafe {
         PDFIUM_INIT.call_once(|| {
-            // 注意: 中文字体提供器不再通过 pdfium-render 的 set_custom_font_provider() 注册。
-            // 原因: 该 API 会把 Rust wasm 模块的 extern "C" 函数指针(即本模块的函数表索引)
-            // 直接传给 PDFium 的 FPDF_SetSystemFontInfo, 但 PDFium 运行在独立的 wasm 模块
-            // (pdfium.js) 中, 无法跨模块调用这些指针, 导致字体映射时触发 wasm trap → panic。
-            // 正确的做法由 JS 端 installChineseFontProvider() 完成: 它把字体回调打补丁到
-            // PDFium 自身的函数表中(与 pdfium-render 处理文件回调的机制一致), 从而支持跨模块。
-            // 此处仅初始化 PDFium 实例即可。
-            web_sys::console::log_1(&"[render] PDFium 实例初始化 (字体提供器由 JS 端安装)".into());
+            // 中文字体：本项目不注册运行时字体提供器（set_custom_font_provider）。
+            // 原因：pdfium-render 会把本 wasm 模块的函数指针交给 PDFium 的
+            // FPDF_SetSystemFontInfo，而 PDFium 运行在独立的 wasm 模块中，
+            // 跨模块 call_indirect 会 trap。
+            //
+            // 替代方案（当前采用）：由 font_embed 在 load_file 阶段把中文字体
+            // 真正**嵌进 PDF 本身**（重写 FontFile2 + /W 字宽表），之后 PDFium
+            // 按常规内嵌字体渲染。这样既不需要跨模块回调，也不会有字宽/字形失真。
+            // 已内嵌字体一律跳过，交还 PDFium 原生渲染。
+            web_sys::console::log_1(&"[render] PDFium 实例初始化 (中文由 font_embed 内嵌处理)".into());
             let pdfium = Pdfium::default();
             PDFIUM = Some(pdfium);
         });

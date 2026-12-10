@@ -51,7 +51,7 @@ rust-wasm-seal/
 │   ├── ofd_parser.rs       # OFD 解析 (ZIP + XML)
 │   ├── ofd_sign.rs         # OFD 签章嵌入 (GB/T 33190-2016)
 │   ├── font_embed.rs       # PDF 中文字体自动嵌入 (CID 替换 + ToUnicode 重写)
-│   ├── font_provider.rs    # PDFium 字体提供器
+│   ├── font_provider.rs    # 中文字体字节注册表(供 font_embed 取用)
 │   ├── seal_menu.rs        # 印章右键菜单 + 验证/属性弹框 (DOM 由 Rust 构建)
 │   ├── search_ui.rs        # 查找弹框
 │   ├── utils.rs            # base64 / 下载 / JSON 工具
@@ -140,7 +140,7 @@ OFD_Plugin.AddTrustAnchor(pemOrB64);
 | `ccall` 未导出函数 | 调 `FPDF_GetSystemFontInfo` 触发 `abort()`，`ABORT` 置位后整页 PDFium 永久失效 | 只用 `typeof mod['_FPDF_Xxx'] === 'function'` 守卫后再调用已导出函数 |
 | `WebAssembly.Table.length` | 是 number 属性，不是方法 | 不加括号；`get/set/grow` 才是方法 |
 | PDFium 字体回调签名 | 形参顺序错会导致字体不生效 | 必须与 `fpdf_sysfontinfo.h` 一致：`(pThis, weight, italic, charset, pitch_family, face, bExact)` |
-| `local_wasm_module` 传错 | 中文字体提供器补丁失效，PDF 中文空白 | 传 wasm-bindgen 导出模块，不是 PDFium Emscripten 模块 |
+| `local_wasm_module` 传错 | pdfium-render 的文件读写回调失效，PDF 无法加载 | 传 wasm-bindgen 导出模块，不是 PDFium Emscripten 模块 |
 | lopdf 0.34 输出 | 字典键值无空格（`/Contents<...>`） | ByteRange 偏移计算需按实际输出长度算，勿假设空格 |
 | ToUnicode 去重 | 同一 CID 对应 Kangxi 字根与标准汉字时，文本提取拿到 ⼀ 而非 一 | 按 Unicode 优先级排序去重（标准 CJK 统一汉字优先） |
 | 字体替换的准入 | 无门控时对**已内嵌**字体也做替换：42KB PDF 被撑到 8MB（打开变慢）、字形/字重/字宽全变（渲染失真） | 替换前必须走**唯一判据** `font_is_embedded_and_renderable()`；已内嵌一律跳过，因为 `ToUnicode` 只影响文本提取，不影响字形渲染 |
@@ -149,6 +149,7 @@ OFD_Plugin.AddTrustAnchor(pemOrB64);
 | 加载路径重复解析 | 打开一次 PDF 解析 4 遍（签章/字体/页面尺寸/加载），单页文档多花数百毫秒 | 只解析一次 `lopdf::Document`，把页数传给 `load_file_with_page_count`、把 `Document` 所有权交给 `preprocess_pdf_for_cjk_with_doc` 复用 |
 | 全量渲染跑两遍 | `LoadFile` 按默认 FitWidth 渲染一次，前端随后 `SetPageMode(1,100)` 又渲染一次，打开耗时翻倍 | ① `set_page_mode` 返回配置是否真变化，未变则跳过；② 前端先 `SetPageMode` 再 `LoadFile`（文档未打开时只更新配置） |
 | `DW 1000` 缺 `/W` | 所有字形按 1000 算宽，空格/标点等 500 宽字符变宽，文字整体右移 | 必须从 `charset → CID→GID → hmtx` 生成 `/W`；注意 NotoSansSC 的 **CID ≠ GID**（gid=372 后分叉），不能直接拿 CID 当 hmtx 下标 |
+| 跨 wasm 模块的字体回调 | 用 `set_custom_font_provider()` 注册字体提供器时，PDFium 字体映射一触发就 wasm trap → panic | PDFium 跑在独立 wasm 模块，`call_indirect` 只能调**自己函数表里**的函数，拿不到 Rust 模块的指针。不要再走这条路：中文字体改由 `font_embed` **直接嵌进 PDF 本体**（见二·九）。曾有一段 326 行的 JS 版提供器绕过此问题，经逐像素验证对画面零贡献后已删除 |
 | 视口算成整篇文档 | 惰性渲染首屏画的是**第 7-12 页**而非第 0 页（100 页文档会挑中间那几页） | ① 滚动容器不一定是 canvas 容器（`#screen` 是 `overflow:visible`，`scrollTop` 恒 0 而 `clientHeight` 等于内容总高）；② 更隐蔽的是**重排未发生**：紧跟 `appendChild` 之后读 `scrollHeight` 还是旧值（等于 `clientHeight`），"可滚动"判定失败继续向上退。正解是用 `getBoundingClientRect()` 量容器顶边屏幕坐标（强制同步布局），彻底绕开"谁在滚动" |
 | `web-sys` 缺 `DomRect` | `get_bounding_client_rect` 编译报 `no method named ...`，即使已开 `HtmlElement` | `Cargo.toml` 的 `web-sys` features 必须显式加 `"DomRect"`；另注意 `dyn_into` 会**消费** `Element`，后续再用需 `clone()` |
 | wasm-pack Windows | 偶发 "failed to create temp dir" | 不要覆盖 `TEMP` 环境变量，直接重试 |

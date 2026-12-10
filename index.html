@@ -159,8 +159,6 @@
                 </div>
                 <div id="screen"></div>
             </div>
-            <!-- 字体提供器调试面板 (仅用于排查中文渲染问题) -->
-            <div id="fontDebug" style="position:fixed; left:8px; bottom:8px; max-width:360px; max-height:42vh; overflow:auto; background:rgba(0,0,0,0.82); color:#9f9; font:11px/1.4 monospace; padding:8px 10px; border-radius:6px; z-index:99999; white-space:pre-wrap; display:none;"></div>
         </div>
     </div>
 
@@ -244,365 +242,22 @@
                 .finally(() => clearTimeout(timer));
         }
 
-        // 字体提供器调试面板 — 把关键事件显示在页面左下角, 方便确认提供器是否被 PDFium 调用
-        const __fontStats = { install: 'pending', mapFont: 0, getFontData: 0, getFontDataFail: 0, skipEmbedded: 0, lastMap: '', lastGetData: '' };
-
         // ============================================================
-        // 已内嵌字体名单 — 决定 MapFont 是否允许顶替
+        // 中文字体处理 —— 全部由 Rust 层完成
         // ------------------------------------------------------------
-        // PDF 自带内嵌轮廓的字体, 必须交还 PDFium 原生渲染, JS 提供器一律不得顶替:
-        //   1. 字宽失真 —— 例如 SimSun 空格 500/1000, NotoSansSC 空格仅 224/1000。
-        //      老式排版软件常用"连续空格"定位文字, 空格一变窄, 整行就左移。
-        //   2. 字形失真 —— 宋体(衬线)被换成黑体(无衬线), 笔画与字形结构都变。
-        //   3. 字重失真 —— SimSun,Bold 被换成 Regular, 叠加原文的 `2 Tr` 描边后
-        //      "粗上加粗", 肉眼明显发黑。
-        // 名单由 Rust 侧在 load_file 的字体预处理阶段直接推送到这里(免去重复解析 PDF)。
-        window.__embeddedFontNames = new Set();
-        // 已通过 register_font 注册到引擎的字体名(小写), 供精确匹配
-        window.__fontRegistryNames = new Set();
-
-        function fontDebug(msg) {
-            console.log('[font] ' + msg);
-            const el = document.getElementById('fontDebug');
-            if (el) {
-                el.style.display = 'block';
-                el.textContent = '[字体提供器调试]\n' +
-                    '安装状态: ' + __fontStats.install + '\n' +
-                    'MapFont 调用: ' + __fontStats.mapFont + '\n' +
-                    'GetFontData 调用: ' + __fontStats.getFontData + ' (失败 ' + __fontStats.getFontDataFail + ')\n' +
-                    '跳过已内嵌字体: ' + __fontStats.skipEmbedded + ' 次\n' +
-                    '已内嵌名单: ' + (window.__embeddedFontNames ? window.__embeddedFontNames.size : 0) + ' 项\n' +
-                    '末次 MapFont: ' + __fontStats.lastMap + '\n' +
-                    '末次 GetFontData: ' + __fontStats.lastGetData + '\n' +
-                    '--- 最近事件 ---\n' + msg;
-            }
-        }
-
+        // PDF 里「未内嵌轮廓」的 CJK 字体由 Rust 的 font_embed 模块处理：
+        // 它在 load_file 阶段把字体真正**嵌进 PDF 本身**（重写 FontFile2 + /W 字宽表），
+        // 之后 PDFium 按常规内嵌字体渲染，不需要任何运行时字体提供器。
+        //
+        // 历史上这里曾有一套 JS 端字体提供器（跨模块往 PDFium 函数表打补丁 +
+        // 7 个 FPDF_SYSFONTINFO 回调 + 字体替换判定，共 326 行）。经逐像素对比验证：
+        // 禁用它与启用它渲染结果**完全一致**，说明它对最终画面零贡献，故整体移除。
+        //
+        // 字体字节仍由 JS 取回（网络/文件 IO 属于宿主职责），但只做一件事：
+        // 交给 Rust 的 register_font() 存入引擎字体注册表，供 font_embed 取用。
         // ============================================================
-        // 跨模块中文字体提供器
-        // ------------------------------------------------------------
-        // pdfium-render 的 set_custom_font_provider() 会把 Rust wasm 模块的 extern "C"
-        // 函数指针(本模块函数表索引)直接传给 PDFium 的 FPDF_SetSystemFontInfo。由于 PDFium
-        // 运行在独立的 wasm 模块(pdfium.js)中, 无法跨模块调用这些指针, 字体映射时会触发
-        // wasm trap → panic。因此这里改为由 JS 直接安装提供器:
-        //   1. 从 PDFium 模块获取其间接函数表 (多类型 funcref 表)
-        //   2. 为每个字体回调(Release/MapFont/GetFont/GetFontData/GetFaceName/
-        //      GetFontCharset/DeleteFont)寻找"形参个数匹配"的表入口并打补丁
-        //      (call_indirect 要求补丁入口形参与回调签名一致, 否则会 trap)
-        //   3. 构造 FPDF_SYSFONTINFO 结构(置于 PDFium 堆中), 各回调字段填入补丁后的表索引
-        //   4. 调用 FPDF_SetSystemFontInfo 注册
-        // 整个流程包在 try/catch 中, 任何异常都不会导致程序崩溃(最坏情况: 中文仍空白)。
-        // ============================================================
-        window.__fontProviderInstalled = false;
+        window.__customFontBytes = null;   // 仅作为"字体是否已加载"的状态标记
 
-        function installChineseFontProvider() {
-            if (window.__fontProviderInstalled) return;
-            const mod = window.__pdfiumModule;
-            if (!mod) { __fontStats.install = '失败: PDFium 模块未就绪'; fontDebug('PDFium 模块未就绪, 跳过字体提供器'); return; }
-            const bytes = window.__customFontBytes;
-            if (!bytes || bytes.length === 0) { __fontStats.install = '失败: 无字体数据'; fontDebug('无字体数据, 跳过字体提供器'); return; }
-
-            try {
-                // 1. 获取 PDFium 的间接函数表 (WebAssembly.Table)
-                //    注意: 本构建(含 V5407+)的 pdfium.js 不再导出全局 wasmTable 运行时方法,
-                //    直接访问 mod.wasmTable 会触发 Aborted('wasmTable' was not exported...)。
-                //    正确的获取路径 (与 pdfium-render 的 bind_to_pdfium 一致):
-                //      mod.wasmExports.__indirect_function_table  (Module['wasmExports'] 已导出)
-                //      或回退 mod.__indirect_function_table / mod.asm.__indirect_function_table
-                let table = null;
-                const tableGetters = [
-                    () => mod.wasmExports && mod.wasmExports.__indirect_function_table,
-                    () => mod.__indirect_function_table,
-                    () => mod.asm && mod.asm.__indirect_function_table,
-                ];
-                for (const get of tableGetters) {
-                    try {
-                        const t = get();
-                        // WebAssembly.Table 的 .length 是 number 属性 (非 function);
-                        // 用 instanceof 或 .get 方法存在性来识别
-                        if (t && (t instanceof WebAssembly.Table || (typeof t.length === 'number' && typeof t.get === 'function'))) {
-                            table = t;
-                            fontDebug('获取到函数表: ' + (t instanceof WebAssembly.Table ? 'WebAssembly.Table(原生)' : 'table-like') + ' length=' + t.length);
-                            break;
-                        } else if (t) {
-                            fontDebug('getter 返回了对象但不是 Table: type=' + typeof t.length + ' hasGet=' + (typeof t.get));
-                        }
-                    } catch (e) { fontDebug('getter 异常: ' + e.message); }
-                }
-                if (!table) { __fontStats.install = '失败: 无法获取函数表'; fontDebug('所有 getter 均无法获取 PDFium 函数表, 跳过字体提供器'); return; }
-                fontDebug('✅ 函数表就绪, 长度=' + table.length);
-
-                const M = mod; // 回调运行在 PDFium 上下文, 操作其堆
-                const fontHandles = new Map();
-                let nextHandle = 1;
-
-                function readCStr(ptr) {
-                    if (!ptr) return '';
-                    const heap = M.HEAPU8;
-                    let s = '', i = ptr;
-                    while (i < heap.length && heap[i] !== 0) { s += String.fromCharCode(heap[i]); i++; }
-                    return s;
-                }
-
-                // 从 sfnt/OTF 字体字节中提取指定表 (table tag 如 'CFF ' / 'cmap')
-                // 用于响应 PDFium 对单个字体表的请求 (table != 0 的情况)
-                function extractTable(bytes, tag) {
-                    if (!bytes || bytes.length < 12) return null;
-                    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-                    const numTables = dv.getUint16(4, false);
-                    let off = 12;
-                    for (let i = 0; i < numTables; i++) {
-                        let t = '';
-                        for (let j = 0; j < 4; j++) t += String.fromCharCode(dv.getUint8(off + j));
-                        const tOff = dv.getUint32(off + 8, false);
-                        const tLen = dv.getUint32(off + 12, false);
-                        if (t === tag) {
-                            return bytes.subarray(tOff, tOff + tLen);
-                        }
-                        off += 16;
-                    }
-                    return null;
-                }
-
-                // 返回中文字体数据。仅对「PDF 未内嵌」的 CJK 字体做兜底替换。
-                //
-                // 【关键】必须跳过已内嵌字体:
-                //   PDF 自带内嵌字体时, PDFium 应使用其原生轮廓 + PDF 内定义的字宽。
-                //   若被我们替换成 NotoSansSC, 会同时造成三种失真:
-                //     1. 字宽失真 —— 例如 SimSun 空格 500/1000, 而 NotoSansSC 空格仅 224/1000。
-                //        老式排版软件常用「连续空格」定位文字, 空格一变窄, 整行就左移。
-                //     2. 字形失真 —— 宋体(衬线)被换成黑体(无衬线), 笔画粗细与字形结构都变。
-                //     3. 字重失真 —— SimSun,Bold 等粗体被换成 Regular; 叠加原文的 `2 Tr`
-                //        描边后"粗上加粗", 肉眼明显发黑。
-                //   故: 命中「已内嵌字体名单」一律 return null, 交还 PDFium 原生渲染。
-                function lookupFont(faceName, charset) {
-                    const raw = (faceName || '');
-                    const lower = raw.toLowerCase();
-
-                    // 1) 已内嵌字体 —— 确定性拒绝(名单由 Rust 侧 scan 得出, 见 get_embedded_font_names)
-                    if (window.__embeddedFontNames && window.__embeddedFontNames.size) {
-                        if (window.__embeddedFontNames.has(lower)) {
-                            fontDebug('跳过已内嵌字体(交还 PDFium 原生渲染): "' + raw + '"');
-                            __fontStats.skipEmbedded = (__fontStats.skipEmbedded || 0) + 1;
-                            return null;
-                        }
-                        // 去掉子集前缀再匹配一次 (如 "ABCDEF+SimSun" -> "simsun")
-                        const plus = lower.indexOf('+');
-                        if (plus === 6 && /^[a-z]{6}$/.test(lower.slice(0, 6))) {
-                            const stripped = lower.slice(7);
-                            if (window.__embeddedFontNames.has(stripped)) {
-                                fontDebug('跳过已内嵌字体(去前缀匹配): "' + raw + '" -> "' + stripped + '"');
-                                __fontStats.skipEmbedded = (__fontStats.skipEmbedded || 0) + 1;
-                                return null;
-                            }
-                        }
-                    }
-
-                    // 2) 精确匹配已注册字体名
-                    if (window.__fontRegistryNames && window.__fontRegistryNames.has(lower)) {
-                        return window.__customFontBytes;
-                    }
-
-                    // 3) 兜底: 仅对明确的 CJK 场景替换。
-                    //    收紧关键词: 去掉 sc/tc/cn 这类过短、误伤面过大的子串
-                    //    (例如 "Calibri" 含 "sc" 会被误判为 CJK, 导致西文字体被换成中文字体)。
-                    //
-                    //    注意: 这里不再用 bExact 做硬性拦截。
-                    //    精确准入已经由第 1 步的「已内嵌字体名单」保证 —— 那才是真正的
-                    //    判据(按 PDF 结构逐字体校验 FontFile 流非空)。若仍用 bExact 一刀切
-                    //    返回 null, 反而会让"确实未内嵌"的中文字体拿不到兜底字体,
-                    //    直接渲染成空白/豆腐块。
-                    const CJK_CHARSET = (charset === 128 || charset === 129 || charset === 134 || charset === 136);
-                    const cjkName = /song|hei|kai|ming|fang|cjk|gb2312|gbk|big5|chinese/.test(lower);
-                    if (!window.__customFontBytes) {
-                        return null;
-                    }
-                    // 名称为空时只在明确 CJK 字符集下兜底(原实现无条件兜底, 会误伤西文)
-                    if (CJK_CHARSET || cjkName || !faceName) {
-                        return window.__customFontBytes;
-                    }
-                    return null;
-                }
-
-                // --- 7 个字体回调: 形参个数必须与 FPDF_SYSFONTINFO 签名严格一致 ---
-                //     PDFium 通过 call_indirect 调用这些表入口, 要求入口类型(形参个数)匹配,
-                //     否则会触发 wasm trap。因此每个回调都显式声明对应数量的命名参数。
-                // Release(pThis) -> void
-                function cbRelease(pThis) { /* 无需操作 */ }
-                // MapFont(pThis, weight, italic, charset, pitch_family, face, bExact) -> void*
-                // 注意: 形参顺序必须与 pdfium/release/include/fpdf_sysfontinfo.h 严格一致!
-                // 头文件定义: (pThis, weight, bItalic, charset, pitch_family, face, bExact)
-                function cbMapFont(pThis, weight, italic, charset, pitch_family, face, bExact) {
-                    const faceName = readCStr(face);
-                    const cs = charset | 0;
-                    // bExact 是 int* 指针, 需解引用取调用方要求的值:
-                    //   1 = 必须精确匹配该字体名(不得用其他字体顶替)
-                    //   0 = 允许近似/兜底替换
-                    let exact = 0;
-                    try { if (bExact) exact = M.HEAPU32[(bExact) >> 2] | 0; } catch (e) { exact = 0; }
-                    const data = lookupFont(faceName, cs);
-                    if (!data) {
-                        fontDebug('MapFont 无匹配字体: "' + faceName + '" charset=' + cs + ' exact=' + exact + ' → 返回 0');
-                        return 0;
-                    }
-                    const handle = nextHandle++;
-                    fontHandles.set(handle, { face: faceName || 'CJK', bytes: data, charset: cs });
-                    // 告知 PDFium 这是精确匹配 (bExact 为 int* 指针)
-                    if (bExact) { try { M.HEAPU32[(bExact) >> 2] = 1; } catch (e) {} }
-                    __fontStats.mapFont++;
-                    __fontStats.lastMap = handle + ':"' + (faceName || 'CJK') + '" cs=' + cs + ' len=' + data.length;
-                    fontDebug('MapFont 命中: "' + (faceName || 'CJK') + '" → handle=' + handle + ' len=' + data.length);
-                    return handle;
-                }
-                // GetFont(pThis, face) -> void*
-                function cbGetFont(pThis, face) { return 0; }
-                // GetFontData(pThis, hFont, table, buffer, bufSize) -> ulong
-                function cbGetFontData(pThis, hFont, tableId, buffer, bufSize) {
-                    const rec = fontHandles.get(hFont | 0);
-                    if (!rec) { __fontStats.getFontDataFail++; __fontStats.lastGetData = 'hFont=' + (hFont|0) + ' 未找到'; return 0; }
-                    const data = rec.bytes;
-                    let out;
-                    if (tableId | 0) {
-                        // PDFium 请求单个表 (如 'CFF ')。把 4 字节 tag 解出后提取对应表。
-                        const tag = String.fromCharCode(
-                            (tableId >>> 24) & 0xff, (tableId >>> 16) & 0xff,
-                            (tableId >>> 8) & 0xff, tableId & 0xff
-                        );
-                        out = extractTable(data, tag);
-                        if (!out) { __fontStats.getFontDataFail++; __fontStats.lastGetData = 'table=' + tag + ' 不存在'; return 0; }
-                    } else {
-                        out = data; // 完整字体文件
-                    }
-                    if (buffer && bufSize >= out.length) {
-                        M.HEAPU8.set(out, buffer);
-                    }
-                    __fontStats.getFontData++;
-                    __fontStats.lastGetData = (tableId ? ('table=' + String.fromCharCode((tableId>>>24)&0xff,(tableId>>>16)&0xff,(tableId>>>8)&0xff,tableId&0xff)) : 'whole') + ' len=' + out.length;
-                    return out.length;
-                }
-                // GetFaceName(pThis, hFont, buffer, bufSize) -> ulong
-                function cbGetFaceName(pThis, hFont, buffer, bufSize) {
-                    const rec = fontHandles.get(hFont | 0);
-                    if (!rec) { __fontStats.getFontDataFail++; return 0; }
-                    const arr = new TextEncoder().encode((rec.face || 'CJK') + '\0');
-                    if (buffer && bufSize >= arr.length) M.HEAPU8.set(arr, buffer);
-                    return arr.length;
-                }
-                // GetFontCharset(pThis, hFont) -> int
-                function cbGetFontCharset(pThis, hFont) {
-                    const rec = fontHandles.get(hFont | 0);
-                    return rec ? rec.charset : 0;
-                }
-                // DeleteFont(pThis, hFont) -> void
-                function cbDeleteFont(pThis, hFont) {
-                    fontHandles.delete(hFont | 0);
-                }
-
-                // 回调定义: 名称 / 函数 / 形参个数
-                const cbDefs = [
-                    { name: 'Release',       fn: cbRelease,      arity: 1 },
-                    { name: 'MapFont',       fn: cbMapFont,      arity: 7 },
-                    { name: 'GetFont',       fn: cbGetFont,      arity: 2 },
-                    { name: 'GetFontData',   fn: cbGetFontData,  arity: 5 },
-                    { name: 'GetFaceName',   fn: cbGetFaceName,  arity: 4 },
-                    { name: 'GetFontCharset', fn: cbGetFontCharset, arity: 2 },
-                    { name: 'DeleteFont',    fn: cbDeleteFont,   arity: 2 },
-                ];
-
-                // 2. 为 7 个回调分配函数表入口
-                //    注意: WebAssembly.Table 的 .length 是 number 属性, 不是方法, 不能加 ()。
-                //
-                //    首选 Emscripten 导出的 Module.addFunction(fn, sig): 它把 JS 回调编译为
-                //    "带正确类型签名"的 wasm 包装函数并放入函数表, 返回表索引。这是最可靠方式,
-                //    彻底避免"把裸 JS 函数塞进 funcref 表" 在 call_indirect 时的类型不匹配 trap。
-                //    签名格式: 首字符为返回类型(i=i32/指针, v=void), 其后各字符为参数类型(均 i32)。
-                const idxMap = {};
-                let mode = 'none';
-                const sigMap = {
-                    Release:        'vi',        // void  (pThis)
-                    MapFont:        'iiiiiiii',  // ptr   (pThis, weight, italic, charset, pitch, face, bExact)
-                    GetFont:        'iii',       // ptr   (pThis, face)
-                    GetFontData:    'iiiiii',    // ulong (pThis, hFont, table, buffer, bufSize)
-                    GetFaceName:    'iiiii',     // ulong (pThis, hFont, buffer, bufSize)
-                    GetFontCharset: 'iii',       // int   (pThis, hFont)
-                    DeleteFont:     'vii',       // void  (pThis, hFont)
-                };
-
-                if (typeof mod.addFunction === 'function') {
-                    try {
-                        for (const def of cbDefs) {
-                            idxMap[def.name] = mod.addFunction(def.fn, sigMap[def.name]);
-                        }
-                        mode = 'addFunction';
-                        fontDebug('✅ 用 addFunction 分配入口: ' + JSON.stringify(idxMap));
-                    } catch (afErr) {
-                        mode = 'none';
-                        for (const k in idxMap) delete idxMap[k];
-                        fontDebug('addFunction 失败, 回退手动扩容: ' + afErr.message);
-                    }
-                }
-
-                if (mode === 'none') {
-                    // 回退: 手动扩容函数表(末尾追加新入口, 不覆盖任何已有函数)
-                    try {
-                        const oldLen = table.length;           // 属性, 非方法
-                        table.grow(cbDefs.length);             // funcref 表默认以 null 填充
-                        for (let i = 0; i < cbDefs.length; i++) {
-                            table.set(oldLen + i, cbDefs[i].fn);
-                            idxMap[cbDefs[i].name] = oldLen + i;
-                        }
-                        mode = 'grow';
-                        fontDebug('函数表扩容成功: ' + JSON.stringify(idxMap));
-                    } catch (growErr) {
-                        fontDebug('⚠️ 函数表扩容失败: ' + growErr.message);
-                    }
-                }
-
-                if (mode === 'none' || Object.keys(idxMap).length < cbDefs.length) {
-                    __fontStats.install = '失败: 无法分配函数表入口';
-                    fontDebug('无法为字体回调分配函数表入口, 跳过');
-                    return;
-                }
-
-                // 3. 构造 FPDF_SYSFONTINFO (version 2): 9 个 i32 字段
-                //    [version, Release, EnumFonts, MapFont, GetFont, GetFontData, GetFaceName, GetFontCharset, DeleteFont]
-                const SIZE = 9 * 4;
-                const ptr = mod._malloc(SIZE);
-                if (!ptr) { __fontStats.install = '失败: 分配结构失败'; fontDebug('分配字体信息结构失败'); return; }
-                const heap = mod.HEAPU32;
-                const sbase = ptr / 4;
-                heap[sbase + 0] = 2;                              // version
-                heap[sbase + 1] = idxMap['Release'] || 0;         // Release
-                heap[sbase + 2] = 0;                              // EnumFonts (v2 未使用)
-                heap[sbase + 3] = idxMap['MapFont'] || 0;         // MapFont
-                heap[sbase + 4] = idxMap['GetFont'] || 0;         // GetFont
-                heap[sbase + 5] = idxMap['GetFontData'] || 0;     // GetFontData
-                heap[sbase + 6] = idxMap['GetFaceName'] || 0;     // GetFaceName
-                heap[sbase + 7] = idxMap['GetFontCharset'] || 0;  // GetFontCharset
-                heap[sbase + 8] = idxMap['DeleteFont'] || 0;      // DeleteFont
-
-                // 4. 注册到 PDFium
-                //    FPDF_SetSystemFontInfo 在本构建中已导出, 可直接 ccall 注册。
-                //    ⚠️ 切勿调用 FPDF_GetSystemFontInfo 做"读回验证": 该函数在当前 PDFium WASM
-                //    构建中并未导出, ccall 会触发 Emscripten 的 abort(), 永久置 ABORT=true 并
-                //    reject 模块 readyPromise, 导致后续所有 PDFium 调用(加载/渲染)都以
-                //    "Aborted(Cannot call unknown function FPDF_GetSystemFontInfo...)" 失败。
-                //    安装是否生效交由实际渲染结果判断, 不再做无法完成的读回验证。
-                if (typeof mod['_FPDF_SetSystemFontInfo'] === 'function') {
-                    mod.ccall('FPDF_SetSystemFontInfo', 'void', ['number'], [ptr]);
-                } else {
-                    fontDebug('⚠️ FPDF_SetSystemFontInfo 未导出, 跳过注册(中文可能空白)');
-                    __fontStats.install = '失败: SetSystemFontInfo未导出';
-                    return;
-                }
-                window.__fontProviderInstalled = true;
-                __fontStats.install = '成功';
-                fontDebug('✅ 中文字体提供器安装成功 (mode=' + mode + ')');
-            } catch (e) {
-                __fontStats.install = '异常: ' + (e && e.message ? e.message : e);
-                fontDebug('⚠️ 字体提供器安装失败 (不影响其余功能): ' + (e && e.message ? e.message : e));
-            }
-        }
 
         async function bootWasm() {
             try {
@@ -642,9 +297,10 @@
                     console.warn('[boot] initialize_pdfium_render 未找到');
                 }
 
-                // ====== 第2.5步: 加载中文字体 (必须在 init_application 之前!) ======
-                // PDFium WASM 没有平台默认字体提供器, CID 中文字体 (如 STSong-Light) 无法渲染
-                // 必须从外部加载中文字体数据并注入到 WASM 模块中, 且必须在 Pdfium::default() 之前完成
+                // ====== 第2.5步: 加载中文字体字节并交给 Rust ======
+                // PDFium WASM 不自带平台字体，PDF 里「未内嵌轮廓」的 CJK 字体需要一份
+                // 可用的字体文件作为替代轮廓。JS 只负责把文件取回来（网络/文件 IO 是宿主职责），
+                // 真正的「何时替换、怎么嵌入」全部由 Rust 的 font_embed 在 load_file 阶段完成。
                 console.log('[boot] 开始加载中文字体...');
                 try {
                     let fontLoaded = false;
@@ -657,9 +313,7 @@
                         if (localResponse.ok) {
                             const fontData = new Uint8Array(await localResponse.arrayBuffer());
                             wasmBindings.register_font(FONT_NAME, fontData);
-                            window.__customFontBytes = fontData;   // 供 JS 端字体提供器使用
-                            window.__customFontName = FONT_NAME;
-                            window.__fontRegistryNames.add(FONT_NAME.toLowerCase());
+                            window.__customFontBytes = fontData;   // 状态标记: 字体已就绪
                             fontLoaded = true;
                             console.log('[boot] 本地字体加载成功, 大小:', fontData.length, 'bytes');
                         }
@@ -677,8 +331,6 @@
                                 const fontData = new Uint8Array(await cdnResponse.arrayBuffer());
                                 wasmBindings.register_font(FONT_NAME, fontData);
                                 window.__customFontBytes = fontData;
-                                window.__customFontName = FONT_NAME;
-                                window.__fontRegistryNames.add(FONT_NAME.toLowerCase());
                                 fontLoaded = true;
                                 console.log('[boot] jsdelivr CDN 字体加载成功, 大小:', fontData.length, 'bytes');
                             }
@@ -688,10 +340,7 @@
                     }
 
                     if (!fontLoaded) {
-                        console.warn('[boot] ⚠️ 所有字体加载方式均失败, 中文 PDF 可能显示空白');
-                    } else {
-                        // 安装跨模块中文字体提供器 (把字体回调打补丁进 PDFium 函数表)
-                        installChineseFontProvider();
+                        console.warn('[boot] ⚠️ 所有字体加载方式均失败, 未内嵌字体的中文 PDF 可能显示空白');
                     }
                 } catch (fontError) {
                     console.warn('[boot] ⚠️ 字体加载异常:', fontError.message, '— 中文 PDF 可能显示空白');

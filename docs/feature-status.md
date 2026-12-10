@@ -16,7 +16,7 @@
 |---|---|---|---|
 | PDF 渲染（位图） | ✅ | `render.rs:284` `render_all_pdf_pages` | 经 `pdfium-render` 0.9.2 出图，叠加印章图层 |
 | OFD 渲染（矢量） | ✅ 近似 | `render.rs:563` `render_all_ofd_pages` | Canvas2D 绘制文本/路径(含 SVG 圆弧)/图片/注释 |
-| 中文字体渲染 | ✅ | `font_provider.rs` + `font_embed.rs` + `lib.rs:1286` | PDFium 字体提供器 + CID 字体自动嵌入双保险；**已内嵌字体不再被替换**（见下） |
+| 中文字体渲染 | ✅ | `font_embed.rs`（唯一路径）+ `font_provider.rs`（字节仓库） | 未内嵌 CJK 字体由 font_embed **真正嵌入 PDF 本体**；已内嵌字体一律交还 PDFium 原生渲染。原 JS 字体提供器已删除（见二·九） |
 | PDF 页数解析 | ✅ | `engine.rs:85` | 主路径 `lopdf::get_pages()`，文本扫描仅作回退 |
 | PDF 页面尺寸 | ✅ | `engine.rs:143`/`191`，`engine.rs:597` | `lopdf` 读 MediaBox，横向页不再写死 |
 | OFD 解析 | ✅ | `ofd_parser.rs:162` | ZIP + XML 真实解析 Text/Path/Image/注释/公共资源 |
@@ -266,6 +266,63 @@ pub fn font_is_embedded_and_renderable(doc: &Document, dict: &Dictionary) -> boo
 1. **两份解析器重复解析**（~250ms + ~130ms）：`load_file` 用 lopdf 解析全文扫签章，PDFium 又独立解析一遍。理想是只保留一份——签章信息可以交给 PDFium 的注释/签名 API，或把 lopdf 解析推迟到真正需要签章信息时。
 2. **恢复已有签章 130 ms**：每枚签章要在一片 16384 字节的 `/Contents` 里试多个偏移提取证书。可改为懒解析（只在打开签章面板/验签时解析），或缓存解析结果。
 3. **首屏 2 页 110 ms**：受 `LAZY_MARGIN_PX = 420` 影响会连第 1 页一起画。若把余量收到 0，首屏只画 1 页约省 55ms，代价是略微下滚就露白。
+
+---
+
+## 二·九、架构收敛：删除 JS 端字体提供器（2026-12-10 续四）
+
+### 缘起
+
+项目定位是**功能基座**，会被多个上层项目复用。分工原则：
+
+- **JS 层**：只做任务编排、数据传递、事件触发。
+- **Rust 层**：所有功能实现，含文档渲染、版式计算、字体处理、命中测试、绘制、UI/DOM。
+
+按此标准审查，`index.html` 里的**跨模块中文字体提供器**属于明确违规：它包含字体替换判定（哪些字体该顶替、哪些必须交还 PDFium）、7 个 `FPDF_SYSFONTINFO` 回调实现、OTF 表提取、以及往 PDFium 函数表打补丁的引擎内部机制操作，共 **326 行**。
+
+更糟的是 Rust 侧已有一份完整实现（`font_provider.rs` 的 `ChineseFontProvider`），但因跨模块调用会 trap 而从未启用——**两套实现、Rust 那套是死代码**。
+
+### 先验证可行性
+
+不直接删，先证明「删掉不影响渲染」。构造 `out/cjk-noembed.pdf`（1271 字节）：Type0/CIDFontType0 + `/Encoding /UniGB-UCS2-H` + **无任何 FontFile**，页面含浅灰矩形（证明内容流生效）与 5 行中文——这是老式中文排版软件导出的典型形态。生成器 `test/make_cjk_noembed.py`。
+
+然后做对照实验：一份原页面，另一份把 `installChineseFontProvider()` 首行插 `return` 彻底废掉，取两侧所有已绘制 canvas 的像素指纹（FNV-1a）逐页比对。
+
+| 样本 | font_embed 行为 | 启用侧深色像素 | 禁用侧深色像素 | 指纹 |
+|---|---|---|---|---|
+| 未内嵌字体样本 | 1,271 → **8,444,326 字节**（真嵌入） | 9,168 | 9,168 | **完全一致** |
+| 单页真实文档（全内嵌） | 无需替换，原样返回 | 21,244 | 21,244 | **完全一致** |
+| 68 页真实文档（全内嵌） | 无需替换，原样返回 | 69,803 | 69,803 | **完全一致** |
+
+结论：JS 提供器对最终画面**零贡献**，`font_embed` 单独足够。
+
+### 实际改动
+
+| 文件 | 改动 |
+|---|---|
+| `index.html` | 删除 247–605 行（字体提供器全部实现 + 调试面板 + 已内嵌名单 Set），换成 16 行说明；删除 `#fontDebug` DOM；字体加载段去掉 `__fontRegistryNames` / `__customFontName` / `installChineseFontProvider()` 调用，仅保留 `register_font()` |
+| `src/render.rs` | 更新 `get_pdfium()` 里过时的注释（原称"字体提供器由 JS 端安装"） |
+| `src/font_provider.rs` | 删除 `ChineseFontProvider` 及其 `PdfiumCustomFontProvider` 实现、`charset_to_str`/`weight_to_str`（共约 140 行死代码），去掉 `pdfium_render` 导入；模块定位改为「字体字节仓库」 |
+
+**净删除约 500 行**，新增 0 行业务逻辑。`index.html` 1364 → 1012 行；`font_provider.rs` 268 → 131 行。
+
+### 回归结果
+
+| 项目 | 结果 |
+|---|---|
+| 未内嵌字体样本 | 深色像素 9,168、86 行文本，与删除前**完全一致** |
+| 单页真实文档 | 152 ms，10 个已内嵌字体名单正常，无错误 |
+| 68 页文档惰性渲染 | 68/68 逐页滚过全部画满，无漏画 |
+| 68 页文档耗时 | 662~749 ms（删除前 643~854 ms），无退化 |
+| 控制台/页面错误 | 无 |
+
+### 已知边界
+
+`font_embed` 对 `IdentityCid` 编码且**无法从 ToUnicode/cmap 推导 Unicode** 的字体是 `continue` 跳过的（`font_embed.rs:1884`）。这类文档若字体未内嵌，会渲染空白。
+
+判断：没有 ToUnicode 又没有内嵌轮廓的中文 PDF，任何阅读器都无法正确显示，实际业务中出现概率极低。若将来确实遇到，正确方向是**在 Rust 内**用 `Closure::wrap` 把回调转成 JS 函数、再经 PDFium 模块的 `addFunction` 注册（pdfium-render 的 `patch_pdfium_function_table` 是 `pub(crate)`，外部不可达），而不是退回 JS——那属于另一轮工作。
+
+**验证脚本**：`test/make_cjk_noembed.py`（构造未内嵌样本）、`test/route-c-verify.mjs`（禁用提供器后检查内容流/文字是否渲染）、`test/route-c-diff.mjs`（两侧像素指纹对比）。
 
 ---
 
