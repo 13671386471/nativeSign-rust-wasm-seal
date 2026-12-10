@@ -465,6 +465,76 @@ if canvas.width() != target_w as u32 || canvas.height() != target_h as u32 {
 
 ---
 
+## 二·十二、七次修复：OFD 落章位置偏移且印章缩小（2026-12-10 续七）
+
+### 现象
+
+同一枚印章（120×120 px）在 PDF 上落章正常；在 OFD 上落章出现两个问题：
+
+1. **印章明显变小**（约为正常尺寸的 42%）
+2. **位置偏上偏左**：点击"经办人："后面的位置，印章却盖到了"经办人"文字上面
+
+### 根因：坐标系与缩放系数都用错了
+
+`render_seal_ofd()` 由 `render_ofd_canvas()` 在 `ctx.restore()` **之后**调用，此时变换矩阵已恢复为单位矩阵，**1 个绘图单位 = 1 个 canvas 像素**。但代码沿用了"矢量对象在 `ctx.scale(scale)` 内绘制"的语境，写出了三行错算：
+
+```rust
+// 修复前
+let sx = (seal.x / physical_box.w) * physical_box.w;   // ① 数学恒等，等于没做
+let sy = (seal.y / physical_box.h) * physical_box.h;   // ① 同上
+let sw = seal.width * self.config.zoom / scale;        // ② 多除了 mm→px 系数
+let sh = seal.height * self.config.zoom / scale;       // ② 同上
+```
+
+| 问题 | 后果 |
+|---|---|
+| ① `(x / w) * w` 自乘自除同一个数 | 数学恒等，纯属误导，什么换算也没做 |
+| ② `sw = width * zoom / scale`，`scale` 是 mm→px 系数 **2.8346** | 印章 120px → **42.3px**，缩小 2.83 倍 |
+| ③ `cx = sx + sw / 2`，`sw` 缩小后圆心随之偏移 | 圆心向左上各偏 **(120 − 42.3) / 2 ≈ 38.8px** → "点经办人后面，章盖到经办人上面" |
+| ④ 直接用 `seal.x` 而不随缩放换算 | zoom ≠ 1 时印章位置比例会变（120 → 42 之外的另一层错误） |
+
+`seal.x/y/width/height` 的单位是 **px @72dpi**（`add_seal` 用 `page_sizes` 换算，OFD 的 `page_sizes` = `physical_box.mm × 2.83464567`，与 PDF 点坐标同一量纲），且**始终对应 zoom = 1.0 的基准尺寸**。
+
+### 修复（`src/render.rs`，两处）
+
+按 PDF 路径（`render_seal` 里 `seal.x * bmp_w / pdf_page_w`）的同一套逻辑换算 —— 用 **canvas 实际像素 / 页面基准像素** 得到当前倍率：
+
+```rust
+const MM_TO_PX: f64 = 2.83464567;
+let base_w = (physical_box.w * MM_TO_PX).max(1.0);
+let base_h = (physical_box.h * MM_TO_PX).max(1.0);
+let kx = canvas_w / base_w;   // 等价于 PDF 路径的 bmp_w / pdf_page_w
+let ky = canvas_h / base_h;
+
+let sx = seal.x * kx;
+let sy = seal.y * ky;
+let sw = seal.width * kx;
+let sh = seal.height * ky;
+```
+
+函数签名由 `(physical_box, scale)` 改为 `(physical_box, canvas_w, canvas_h)`；选中框（`draw_selection_rect`）原先复制了同一份错误公式，一并改为同一套换算。
+
+### 量化验证
+
+新增 `test/measure-ofd-seal.mjs`：给定点击点的相对位置落章，读回 `seal` 数据，再从 canvas 像素里用红色阈值（`R>150 && R−G>50 && R−B>50`）扫出红圈包围盒，与点击点比对。搜索窗口以 `seal` 中心为基准 ±80px，避开文档自带的红字（"何永进"）。
+
+| 场景 | 期望 | 修复前 | 修复后 |
+|---|---|---|---|
+| 点击"经办人："后面 `(420, 570)` | 中心 (420, 570)，尺寸 120×120 | 42.3×42.3，圆心偏 (-38.8, -38.8) | ✅ 中心 (419.5, 569.5)，**尺寸 120×120**，偏差 (-0.5, -0.5) |
+| `sample.ofd` 点击 (50%, 50%) | 中心 (297.6, 420.9) | — | ✅ 尺寸 121×121，偏差 (-0.5, -0.5) |
+| 缩放稳定性 | 印章锚定同一页面位置 | zoom≠1 时比例漂移 | ✅ zoom = 0.5 / 1 / 1.5 / 2 下位置恒为页面 60.61% |
+| `0901c3fa….pdf`（PDF 回归） | 正常 | — | ✅ 292 ms，1 页正常 |
+
+偏差恒为 0.5px 源于像素中心与整数坐标的取整关系，非缺陷。
+
+### 教训
+
+**"这块代码在 `ctx.save()` 里面"是一个必须逐行确认的前提，不能靠印象继承。** 印章绘制在 `ctx.restore()` 之后、位于像素坐标系，而它上面的矢量对象在 `scale` 内绘制；两段代码相邻，坐标系却不同。错算还叠了两层：`(x/w)*w` 的恒等式掩盖了"这里本该有换算"的事实，`/ scale` 又多除了一次系数 —— 两个错误互相掩护，直到用像素测量比对才暴露。
+
+**凡是"落章位置与尺寸"，都要用像素包围盒量出来验证，不能只看代码是否"看起来合理"。**
+
+---
+
 ## 三、当前真正待办（按对"可被信任"的影响排序）
 
 ### P0 — 签名可被第三方验证

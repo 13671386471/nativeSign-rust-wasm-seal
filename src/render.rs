@@ -1058,22 +1058,25 @@ impl RenderEngine {
 
         ctx.restore();
 
-        // 印章叠加 (坐标需从 mm 转为像素)
+        // 印章叠加 (坐标换算见 render_seal_ofd 注释)
+        let cw = w;
+        let ch = h;
         for seal in &doc_state.seals {
             if seal.page_index == page.index {
-                self.render_seal_ofd(&ctx, seal, physical_box, scale)?;
+                self.render_seal_ofd(&ctx, seal, physical_box, cw, ch)?;
             }
         }
 
-        // 选中框 (与 render_seal_ofd 使用同一坐标映射)
+        // 选中框 (与 render_seal_ofd 使用同一套换算)
         if let Some(sel_id) = doc_state.selected_seal {
+            const MM_TO_PX: f64 = 2.83464567;
+            let base_w = (physical_box.w * MM_TO_PX).max(1.0);
+            let base_h = (physical_box.h * MM_TO_PX).max(1.0);
+            let kx = cw / base_w;
+            let ky = ch / base_h;
             for seal in &doc_state.seals {
                 if seal.page_index == page.index && seal.id == sel_id {
-                    let sx = (seal.x / physical_box.w) * physical_box.w;
-                    let sy = (seal.y / physical_box.h) * physical_box.h;
-                    let sw = seal.width * self.config.zoom / scale;
-                    let sh = seal.height * self.config.zoom / scale;
-                    draw_selection_rect(&ctx, sx, sy, sw, sh);
+                    draw_selection_rect(&ctx, seal.x * kx, seal.y * ky, seal.width * kx, seal.height * ky);
                 }
             }
         }
@@ -1338,19 +1341,57 @@ impl RenderEngine {
         Ok(())
     }
 
-    /// OFD 印章渲染 (坐标基于物理页面, 单位 mm)
+    /// OFD 印章渲染
+    ///
+    /// ## 坐标系与缩放：与 `render_seal`（PDF 路径）保持同一套换算
+    ///
+    /// 本函数由 `render_ofd_canvas` 在 `ctx.restore()` **之后**调用，
+    /// 此时变换矩阵已恢复为单位矩阵，1 个绘图单位 = 1 个 canvas 像素。
+    ///
+    /// `seal.x/y/width/height` 的单位是 **px @72dpi**（`add_seal` 用
+    /// `page_sizes` 换算得出，OFD 的 `page_sizes` 是
+    /// `physical_box.mm * 2.83464567`，与 PDF 点坐标同一量纲）。
+    /// 这个存储值始终对应 **zoom = 1.0 时的基准尺寸**，不随当前缩放变化。
+    ///
+    /// 因此必须像 PDF 路径（`render_seal` 里 `seal.x * bmp_w / pdf_page_w`）
+    /// 那样，按 **canvas 实际像素 / 页面基准像素** 的比例换算：
+    ///
+    /// ```text
+    /// k  = canvas.width  / (physical_box.w * 2.83464567)   // 当前渲染倍率
+    /// sx = seal.x * k
+    /// sw = seal.width * k
+    /// ```
+    ///
+    /// ## 早先实现的三个错误
+    ///
+    /// 1. `sx = (seal.x / physical_box.w) * physical_box.w` 是**数学恒等**
+    ///    （自乘自除同一个数），等于什么都没做，纯属误导
+    /// 2. `sw = seal.width * zoom / scale` **多除了 mm→px 系数 2.8346**，
+    ///    印章缩小到 42.3px（应为 120px）
+    /// 3. 因为 `cx = sx + sw/2`，`sw` 缩小后圆心向左上各偏
+    ///    `(120 - 42.3) / 2 ≈ 38.8px` —— 表现为"点经办人后面，
+    ///    章却盖到了经办人上面"
     fn render_seal_ofd(
         &self,
         ctx: &CanvasRenderingContext2d,
         seal: &PlacedSeal,
         physical_box: &ofd_parser::OfdRect,
-        scale: f64,
+        canvas_w: f64,
+        canvas_h: f64,
     ) -> Result<(), JsValue> {
-        // 印章坐标 (归一化到页面物理尺寸)
-        let sx = (seal.x / physical_box.w) * physical_box.w;
-        let sy = (seal.y / physical_box.h) * physical_box.h;
-        let sw = seal.width * self.config.zoom / scale;
-        let sh = seal.height * self.config.zoom / scale;
+        // 页面基准像素尺寸（zoom = 1.0 时），与 add_seal 里 page_sizes 的口径一致
+        const MM_TO_PX: f64 = 2.83464567;
+        let base_w = (physical_box.w * MM_TO_PX).max(1.0);
+        let base_h = (physical_box.h * MM_TO_PX).max(1.0);
+
+        // 当前渲染倍率 = canvas 实际像素 / 基准像素（等价于 PDF 路径的 bmp_w / pdf_page_w）
+        let kx = canvas_w / base_w;
+        let ky = canvas_h / base_h;
+
+        let sx = seal.x * kx;
+        let sy = seal.y * ky;
+        let sw = seal.width * kx;
+        let sh = seal.height * ky;
 
         let cx = sx + sw / 2.0;
         let cy = sy + sh / 2.0;
