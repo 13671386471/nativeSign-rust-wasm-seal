@@ -1476,8 +1476,24 @@ fn winansi_byte_to_unicode(b: u8) -> u32 {
 }
 
 /// 该字体是否需要中文替换 (避免对纯拉丁/符号字体无谓嵌入)
+/// 判断字体是否"值得替换为 NotoSansSC"(仅 CJK)
+///
+/// ## 名称判据必须用"完整词", 不能用两字母子串
+///
+/// 原实现用 `lower.contains("gb")` / `"sc"` / `"tc"` / `"jp"` / `"kr"` 这类
+/// **两字母子串**匹配, 会把无关字体名字里的偶然片段当成语言标记。
+/// 实测踩坑: 标准 14 号符号字体 `ZapfDingbats` 的 "zapfDin**gb**ats" 含 `gb`,
+/// 被判为 CJK 字体而替换。后果是**单字节编码的 Type1 符号字体被换成双字节
+/// CID 字体**, `remap_string` 按 WinAnsi 逐字节展开成 2 字节 CID,
+/// 字形与字宽全部错位(符号变豆腐块, 空格变宽)。
+///
+/// 现改为: 两字母语言标记必须在**词边界**上出现(如 `SimSun-GB`,
+/// `STSong-SC`, 由 `-` / `,` / 空格 / 字符串边界分隔), 或与常见字体名词
+/// (`song`/`hei`/`kai`/...)组合出现。`ZapfDingbats` 因此不再命中。
 fn is_cjk_font(name: &str, code_to_unicode: &HashMap<u32, u32>, enc: CodeEncoding) -> bool {
     let lower = name.to_lowercase();
+
+    // 明确的中文字体名词 —— 这些子串足够长, 不会被英文单词偶然包含
     if lower.contains("song")
         || lower.contains("hei")
         || lower.contains("kai")
@@ -1487,15 +1503,36 @@ fn is_cjk_font(name: &str, code_to_unicode: &HashMap<u32, u32>, enc: CodeEncodin
         || lower.contains("stsong")
         || lower.contains("simsun")
         || lower.contains("cjk")
-        || lower.contains("gb")
-        || lower.contains("sc")
-        || lower.contains("tc")
-        || lower.contains("jp")
-        || lower.contains("kr")
         || lower.contains("chinese")
+        || lower.contains("yahei")
+        || lower.contains("dengxian")
     {
         return true;
     }
+
+    // 两字母语言标记必须落在词边界上:
+    // 命中 "SimSun-GB" / "STSong,SC" / "MS Mincho JP" 这类命名,
+    // 但不会命中 "ZapfDingbats"(gb 在词中间) 这类无关词。
+    // 分隔符: 字符串首尾、'-'、','、'_'、'.'、' '、'+'
+    for tag in ["gb", "sc", "tc", "jp", "kr"] {
+        let bytes = lower.as_bytes();
+        let tag_b = tag.as_bytes();
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(tag) {
+            let start = from + pos;
+            let end = start + tag_b.len();
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+            if from >= lower.len() {
+                break;
+            }
+        }
+    }
+
     // 编码层面判断: Unicode 类 CJK CMap
     if matches!(enc, CodeEncoding::Unicode2Byte) {
         return true;
@@ -1557,6 +1594,97 @@ fn remap_string(
                 let u = code_to_unicode.get(&code).copied().unwrap_or(code);
                 push_cid(&mut out, u, code);
             }
+        }
+    }
+    out
+}
+
+/// 把内容流里"作为分隔符使用的"不可见字符归一为空格 (0x20)
+///
+/// ## 为什么需要这一步
+///
+/// PDF 规范 7.2.3 定义的空白字符共有 6 个:
+/// `NUL(0x00)` `HT(0x09)` `LF(0x0A)` `FF(0x0C)` `CR(0x0D)` `SP(0x20)`。
+///
+/// 而 `lopdf 0.34` 的 `content_space()`(`src/nom_parser.rs:462`) 只认
+/// `b" \t\r\n"` 四个, **漏掉了 NUL 与 FF**。更糟的是 `Content::decode`
+/// 内部走 `strip_nom`, 它只取 `r.ok()` 而**不检查剩余输入**; 上层 `many0`
+/// 遇到解析失败就停止 —— 于是"解析失败"被静默降级成"只解析出前半截操作列表",
+/// 调用方完全无法察觉。
+///
+/// 实测 `D:/工作文档/高度不一致文件.pdf`(11 页) 每页内容流都夹着大量 NUL
+/// 填充(第 1 页 3819 个), 全部落在 `( )` 字符串之外的空白位置。归一化前
+/// `Content::decode` 只解析出 **1 个操作 `q`**, 重写并保存后整页内容流只剩
+/// `"q "` 两个字节 —— 连图片(`/Im1 Do`)一起消失, 渲染出来就是纯白页。
+/// (该文档用 Chrome 内置 PDFium 阅读器打开完全正常, 证明文档本身无误。)
+///
+/// ## 只改字符串与十六进制串之外的字节
+///
+/// - `( )` 字面量内是**文字内容**, 改动会破坏文档; 需处理 `\` 转义与嵌套括号
+/// - `<...>` 十六进制串内是**二进制数据**, 必须原样保留
+/// - `<<...>>` 是字典(出现在 BDC/DP 的属性参数里), 其内部 NUL 同样是分隔符,
+///   应当归一化, 故与十六进制串区分对待
+fn normalize_content_whitespace(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    // 状态栈: b'L' = 字面量字符串内部, b'D' = 字典内部(仍属"空白有效"区)
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_hex = false;
+    let mut i = 0usize;
+    while i < out.len() {
+        let b = out[i];
+        if in_hex {
+            if b == b'>' {
+                in_hex = false;
+            }
+            i += 1;
+            continue;
+        }
+        if stack.last() == Some(&b'L') {
+            // 字面量字符串内部: 只跟踪嵌套与转义, 不做任何替换
+            match b {
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'(' => stack.push(b'L'),
+                b')' => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        // 以下是 Normal 或字典内部: NUL / FF 作为空白归一为空格
+        match b {
+            b'(' => {
+                stack.push(b'L');
+                i += 1;
+            }
+            b'<' => {
+                if i + 1 < out.len() && out[i + 1] == b'<' {
+                    stack.push(b'D');
+                    i += 2;
+                } else {
+                    in_hex = true;
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < out.len() && out[i + 1] == b'>' {
+                    if stack.last() == Some(&b'D') {
+                        stack.pop();
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            0x00 | 0x0C => {
+                out[i] = b' ';
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
     out
@@ -1871,6 +1999,26 @@ pub fn embed_cjk_fonts_with_doc(
             } else {
                 base_font
             };
+
+            // 【硬门控】非 Type0(复合)字体一律不替换。
+            //
+            // 目标是 "把缺少汉字轮廓的 CJK 字体替换成内嵌的 NotoSansSC",
+            // 而需要内嵌汉字的情形必然是双字节编码的 Type0/CID 字体。
+            // Type1 / TrueType 单字节简单字体(含标准 14 号: Helvetica、
+            // Times-Roman、ZapfDingbats、Symbol 等)由 PDFium 内置度量与字形
+            // 直接渲染, 不需要也不应该替换 —— 强行替换会把单字节字符流
+            // 按双字节 CID 重写, 造成字形、字宽、字距全面错位。
+            //
+            // 实测: 忘记加这道门控时, `ZapfDingbats` 因名字里含 "gb" 被误判为
+            // CJK, 替换后符号变豆腐块、空格变宽。
+            let is_type0 = matches!(
+                fdict.get(b"Subtype".as_ref()),
+                Ok(Object::Name(s)) if s.as_slice() == b"Type0"
+            );
+            if !is_type0 {
+                continue;
+            }
+
             let cjk = is_cjk_font(&detect_name, &code_to_unicode, enc);
             if !cjk {
                 continue;
@@ -1953,18 +2101,52 @@ pub fn embed_cjk_fonts_with_doc(
                     .decompressed_content()
                     .unwrap_or_else(|_| stream.content.clone())
             };
-            let content = Content::decode(&content_data).map_err(|e| {
-                (
-                    format!("内容流解码失败: {:?}", e),
-                    embedded_names.clone(),
-                )
-            })?;
+            // 【关键】先把规范允许但 lopdf 不认的空白字符(NUL/FF)归一为空格,
+            // 否则 Content::decode 会静默截断, 只解析出前几个操作,
+            // 重写保存后整页内容流被清空 → 渲染纯白。
+            // 详见 normalize_content_whitespace 的文档注释。
+            let normalized = normalize_content_whitespace(&content_data);
+            let content = match Content::decode(&normalized) {
+                Ok(c) => c,
+                Err(e) => {
+                    // 解析失败: 该页内容流原样保留, 宁可字体不替换也不能画成白板
+                    web_sys::console::warn_1(
+                        &format!(
+                            "[font_embed] 内容流解码失败, 该页保持原样 (page={:?}, {} 字节): {:?}",
+                            page_id,
+                            content_data.len(),
+                            e
+                        )
+                        .into(),
+                    );
+                    continue;
+                }
+            };
             let rewritten = rewrite_operations(content.operations, font_map, uni2cid);
             let encoded = Content {
                 operations: rewritten,
             }
             .encode()
             .map_err(|e| (e.to_string(), embedded_names.clone()))?;
+
+            // 【完整性校验】lopdf 的 Content::decode 在遇到无法解析的字节时会
+            // "静默截断"(strip_nom 不校验剩余输入), 返回 Ok 但操作列表严重不全。
+            // 这里用"编码结果比原始内容流短太多"作为不可信的判据:
+            // 正常重写只会让字节数增加(1 字节字符码 → 2 字节 CID),
+            // 缩水到 50% 以下必然意味着解析吞掉了大量内容, 此时保持原样。
+            if !content_data.is_empty() && encoded.len() * 2 < content_data.len() {
+                web_sys::console::warn_1(
+                    &format!(
+                        "[font_embed] 内容流解析不完整, 该页保持原样 (page={:?}): 原始 {} 字节 → 重写 {} 字节",
+                        page_id,
+                        content_data.len(),
+                        encoded.len()
+                    )
+                    .into(),
+                );
+                continue;
+            }
+
             // 关键: 必须用 set_plain_content 去掉原流上的 /Filter (如 FlateDecode),
             // 否则写入的未压缩内容会被当成压缩数据解压, 导致内容流为空/损坏。
             if let Ok(Object::Stream(s)) = doc.get_object_mut(content_id) {
