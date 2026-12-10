@@ -356,6 +356,18 @@ function createOFDPlugin(wasmModule) {
     return mod.set_page_mode(mode, param);
   }
 
+  /**
+   * 惰性渲染：补画当前可视区附近的页面。
+   *
+   * 打开文档时只为可视页渲染位图，其余页只留占位 canvas 撑出滚动高度。
+   * 滚动 / 翻页 / 缩放后由前端调用本函数补画。
+   * 返回本次实际渲染的页数（0 = 可视区已画完）。
+   */
+  async function RenderVisiblePages() {
+    if (typeof mod.render_visible_pages !== 'function') return 0;
+    return mod.render_visible_pages();
+  }
+
   async function SetCurrPage(page) {
     return mod.set_curr_page(page);
   }
@@ -539,6 +551,7 @@ function createOFDPlugin(wasmModule) {
 
     // 渲染
     SetPageMode,
+    RenderVisiblePages,
     SetCurrPage,
     GetCurrentPage,
     GetCurrAction,

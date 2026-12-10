@@ -161,6 +161,114 @@ pub fn font_is_embedded_and_renderable(doc: &Document, dict: &Dictionary) -> boo
 
 ---
 
+## 二·七、三次改造：首屏惰性渲染（2026-12-10 续二）
+
+### 动机
+
+前两轮把单页文档从 3s 降到 130ms 量级，但**页数一多，耗时仍与页数成正比**：`render_all_pdf_pages` 打开文档时就把每一页都渲染成位图（每页一次 PDFium 光栅化 + 一次 `putImageData`，595×841 约 2MB/页）。100 页文档光位图就 200MB 级，首屏还要等全部画完。
+
+改为：**打开时只预排版（算尺寸、建占位 canvas 撑滚动高度），只为可视区附近的页真正画位图**；滚动时按需补画。
+
+### 实现
+
+| 位置 | 内容 |
+|---|---|
+| `render.rs` 常量 | `LAZY_MARGIN_PX = 420`（视口上下各预渲染余量）、`LAZY_MAX_PER_BATCH = 3`（单批上限）、`PLACEHOLDER_BG` |
+| `render.rs` 字段 | `layout: Vec<PageLayout>`（每页尺寸）、`painted: HashSet<u32>`（已画页号），`refresh` 时清空 |
+| `render_all_pdf_pages` | 算全部页版面 → `drop(document)` → 建全部占位 canvas → 调 `render_visible_pdf_pages` |
+| `render_visible_pdf_pages` | 求视口范围 → 筛出"与视口相交且未画"的页 → 按到视口中心距离排序 → 截断到 3 页 → 交给 `paint_pdf_page_batch` |
+| `paint_pdf_page_batch` | 一次 `load_pdf_from_byte_slice` 承载本批全部页，逐页渲染写入占位 canvas，成功后记入 `painted` |
+| `lib.rs` | 新增 `#[wasm_bindgen] render_visible_pages() -> u32` |
+| `js/ofd_plugin.js` | 新增 `RenderVisiblePages()` 并导出 |
+| `index.html` | `requestLazyRender()`：`requestAnimationFrame` 节流 + `__lazyPending` 互斥，挂在 `scroll` 与 `scrollToPage` 上 |
+
+### 踩坑：视口算成了整篇文档（两次）
+
+首屏画出来的是**第 7-12 页**而不是第 0-1 页。两次都错在"怎么算视口"。
+
+**第一次**：`lazy_view_range` 对 `#screen` 读 `scrollTop`。但 `#screen` 不是滚动容器（`overflow: visible`），`scrollTop` 恒为 0，而它的 `clientHeight` 等于内容总高 16972 → 视口 = 整篇文档 → 按"到视口中心最近"排出来就是中间那几页。
+
+**第二次**：改成沿祖先链找 `scrollHeight > clientHeight` 的元素，选中了 `.doc-body`（正确）。但**依然错**：本函数在 `render_all_pdf_pages` 里紧跟 20 次 `appendChild` 之后调用，此刻 canvas 刚挂上 DOM、**浏览器还没重排**，`.doc-body` 的 `scrollHeight` 仍等于 `clientHeight`（都是 800），被判为"不可滚动"跳过，又一路退到 `#screen` → 同样的错。
+
+**最终方案**：不再猜"谁在滚动"，改用 `getBoundingClientRect()` 量**容器内容顶边在视口中的 y 坐标**。该调用强制同步布局，不受重排时序影响；无论 `scrollTop` 落在哪一层，结果都正确。同时沿祖先链用各元素的 `rect.top/bottom` 收紧可视区（`.doc-body` 高 800、窗口高 1000 时，真正可见的只有中间 800）。
+
+另加**兜底**：若算出视口高度超过文档总高 60%，说明上面某步仍失真，此时只画"前 1.5 页"，绝不通篇渲染——宁可少画（滚动会补），不可白画（正是要避免的开销）。
+
+> 附带修好一个隐藏 bug：`Cargo.toml` 的 `web-sys` 缺 `DomRect` 特性，`get_bounding_client_rect` 编译不过。已补。
+
+### 量化结果
+
+20 页样本（`out/multi20.pdf`，48,671 字节）：
+
+| 指标 | 改造前（全量渲染） | 改造后（惰性） |
+|---|---|---|
+| 加载耗时 | 与页数线性增长 | **172~294 ms**（与页数基本无关） |
+| 首屏绘制页数 | 20 / 20 | **2 / 20**（第 0、1 页） |
+| 滚动到第 15 页 | — | 补画 3 页（13、14、15） |
+| 逐页滚过全部 | — | **20 / 20 全部画满，无漏画** |
+| 滚动条两端 | 可达 | 可达（`atBottom=16172=max`、`atTop=0`） |
+| 控制台/页面错误 | — | 无 |
+
+单页真实文档（42,779 字节）回归：**126 ms**（改造前 142 ms），无退化。
+
+**验证脚本**：`test/lazy-render.mjs`（首屏页数 + 滚动补画 + 滚动条）、`test/lazy-fullwalk.mjs`（逐页滚过 20 页验证无漏画）、`test/probe-scroller.mjs`（诊断祖先链各元素 `scrollHeight/clientHeight`）。
+
+**关键认知**：**"视口"不是能从 `scrollTop` 反推出来的量**。滚动容器可能不是你以为的那个元素；即使找对了，DOM 刚变更、重排未发生时读到的尺寸也是旧的。`getBoundingClientRect()` 是唯一能强制同步布局、直接给出"屏幕坐标"的接口，涉及可视区计算时应当优先用它。
+
+---
+
+## 二·八、四次优化：真实 68 页文档性能剖析（2026-12-10 续三）
+
+样本：`自测试文档.pdf` — 5.54 MB、**68 页**、34 个全内嵌 Type0 字体、146 个图片对象、3 枚已有签章。
+
+### 逐阶段耗时（页面内 `performance.now`）
+
+| 阶段 | 耗时 | 归属 |
+|---|---|---|
+| fetch 取二进制 | 32~50 ms | 页面/网络，与引擎无关 |
+| `SetPageMode` | 2~3 ms | 文档未打开，只写配置 |
+| **`LoadFile`** | **~600 ms** | 见下细分 |
+| 等两帧到首屏合成 | 100~160 ms | 浏览器合成 |
+
+`LoadFile` 内部：
+
+| 子阶段 | 耗时 | 可否省 |
+|---|---|---|
+| lopdf 解析 + 签章扫描 + 字体门控 | ~250 ms | 部分（与 PDFium 重复解析） |
+| 恢复 3 枚已有签章（逐枚解析 PKCS#7） | ~130 ms | 可省（懒解析） |
+| **PDFium 载入文档** | 130~220 ms | 难省（首次建页树/字体资源） |
+| 计算 68 页版面 | 31~59 ms（**原 263 ms**） | 已优化 |
+| 创建 68 个占位 canvas | 2~5 ms | 已最优 |
+| 渲染首屏 2 页（每页约 55 ms） | ~110 ms | 必须付 |
+
+### 本轮的优化
+
+**1. `pages.get(i)` → `pages.page_size(i)`：版面计算 263 ms → 31 ms**
+
+`pages.get()` 走 `FPDF_LoadPage`，为读一个宽高，把整页内容流、资源、字体全部解析。`page_size()` 走 `FPDF_GetPageSizeByIndexF`，只读页对象 `/MediaBox`，不加载页面。68 页省下约 230 ms。
+
+**2. 同一份 PDF 不再被 PDFium 加载两次：省 94~160 ms**
+
+原流程是「加载文档 → 算完版面 `drop(document)` → 绘制时又 `load_pdf_from_byte_slice` 一遍」。改为把 `&PdfDocument` 一路传下去复用（新增 `render_visible_pdf_pages_with` / `paint_pdf_page_batch_with`）。
+
+**3. 占位 canvas 改用 1×1 后备缓冲（内存 129.8 MB → 2KB，但无性能收益）**
+
+68 个 595×841 canvas 的后备位图 `68 × 595 × 841 × 4 = 129.8 MB`。CSS 尺寸决定布局、`canvas.width/height` 决定位图内存，两者本可分离。改为占位期 1×1、绘制时才扩容。
+
+实测**打开耗时无改善**，说明浏览器没因这批占位位图产生实质开销。改动保留（省内存、无害），但不计入性能收益。
+
+> 这条值得记：**先量化再下结论**。130MB 看起来必然是瓶颈，实测却不是。
+
+### 结论：还能优化什么
+
+当前 ~600 ms 里约 **350 ms 是必须付的**（lopdf 全文解析、PDFium 首次载入、首屏位图渲染）。剩余可压缩空间：
+
+1. **两份解析器重复解析**（~250ms + ~130ms）：`load_file` 用 lopdf 解析全文扫签章，PDFium 又独立解析一遍。理想是只保留一份——签章信息可以交给 PDFium 的注释/签名 API，或把 lopdf 解析推迟到真正需要签章信息时。
+2. **恢复已有签章 130 ms**：每枚签章要在一片 16384 字节的 `/Contents` 里试多个偏移提取证书。可改为懒解析（只在打开签章面板/验签时解析），或缓存解析结果。
+3. **首屏 2 页 110 ms**：受 `LAZY_MARGIN_PX = 420` 影响会连第 1 页一起画。若把余量收到 0，首屏只画 1 页约省 55ms，代价是略微下滚就露白。
+
+---
+
 ## 三、当前真正待办（按对"可被信任"的影响排序）
 
 ### P0 — 签名可被第三方验证

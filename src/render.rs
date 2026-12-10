@@ -127,6 +127,35 @@ pub enum PageMode {
 }
 
 // ============================================================
+// 惰性渲染策略
+// ============================================================
+
+/// 可视区上下各预渲染多少像素。约半页的高度,
+/// 让快速滚动时下一屏已经在画, 但不会一上来就画很多页。
+const LAZY_MARGIN_PX: f64 = 420.0;
+/// 一次惰性渲染最多补画几页, 防止"滚到很远"时一次性卡死。
+const LAZY_MAX_PER_BATCH: usize = 3;
+
+/// 阶段性耗时打点开关。
+///
+/// 打开后在控制台输出 `[profile] xxx 123 ms`，用于定位打开慢在哪一段。
+/// 关闭时只付一次布尔判断，不产生字符串格式化与 console 调用。
+const PROFILE_TIMING: bool = true;
+
+/// 输出一条 `[profile]` 耗时日志（受 `PROFILE_TIMING` 控制）。
+fn profile_log(msg: &str, elapsed_ms: f64) {
+    if PROFILE_TIMING {
+        web_sys::console::log_1(&format!("[profile] {} {:.0} ms", msg, elapsed_ms).into());
+    }
+}
+
+/// 占位 canvas 的底纹。
+///
+/// 未渲染的页是**空 canvas**（不是白底），保持默认透明会露出容器的灰色底，
+/// 观感上像"页面缺失"。这里给它一个白底，视觉上就是一页尚未绘制的白纸。
+const PLACEHOLDER_BG: &str = " background: #fff;";
+
+// ============================================================
 // 渲染引擎
 // ============================================================
 
@@ -134,6 +163,21 @@ pub struct RenderEngine {
     config: RenderConfig,
     container_id: String,
     current_page: u32,
+    /// 每页的版面信息（创建占位 canvas 时算好，惰性渲染直接取用）
+    layout: Vec<PageLayout>,
+    /// 已真正绘制位图的页（惰性渲染据此跳过重复渲染）
+    painted: std::collections::HashSet<u32>,
+}
+
+/// 单页版面信息
+#[derive(Clone, Copy)]
+struct PageLayout {
+    /// PDF 页面逻辑尺寸（pt）
+    page_w: f64,
+    page_h: f64,
+    /// canvas 像素尺寸
+    target_w: i32,
+    target_h: i32,
 }
 
 impl RenderEngine {
@@ -142,6 +186,8 @@ impl RenderEngine {
             config: RenderConfig::default(),
             container_id: container_id.to_string(),
             current_page: 0,
+            layout: Vec::new(),
+            painted: std::collections::HashSet::new(),
         }
     }
 
@@ -261,9 +307,12 @@ impl RenderEngine {
     // ===== 主渲染入口 =====
 
     /// 刷新渲染 — 渲染全部页面为连续滚动画布
-    pub fn refresh(&self, doc_state: &DocState) -> Result<(), JsValue> {
+    pub fn refresh(&mut self, doc_state: &DocState) -> Result<(), JsValue> {
         // 先清除旧页面
         self.clear_all_canvases();
+        // 版面与已绘标记必须随文档/缩放变化一并失效
+        self.layout.clear();
+        self.painted.clear();
 
         // 二次防御：检查是否可以渲染
         if !doc_state.is_opened || doc_state.raw_data.is_empty() || doc_state.page_count == 0 {
@@ -289,13 +338,226 @@ impl RenderEngine {
         Ok(())
     }
 
-    /// 一次性渲染全部 PDF 页面 — 每个页面一个 canvas, 垂直堆叠
-    fn render_all_pdf_pages(&self, doc_state: &DocState) -> Result<(), JsValue> {
+    /// 计算当前可视区（容器内容坐标），供惰性渲染判断哪些页需要真正绘制。
+    ///
+    /// 返回 `(视口上部 y, 视口下部 y)`，已向外各扩 `LAZY_MARGIN_PX`。
+    ///
+    /// ## 为什么不用 `scrollTop + clientHeight`
+    ///
+    /// 踩过两次坑，都出现在"打开文档的瞬间"这一次调用上：
+    ///
+    /// 1. 滚动不一定发生在 `#screen` 上。本页结构是 `.doc-body`（滚动容器）
+    ///    包着 `#screen`（canvas 容器）。对着 `#screen` 读 `scrollTop` 永远是 0，
+    ///    而它的 `clientHeight` 等于内容总高，视口会被算成"整篇文档"。
+    /// 2. 于是改成沿祖先链找 `scrollHeight > clientHeight` 的元素。结果依然错：
+    ///    本函数在 `render_all_pdf_pages` 里紧跟 `appendChild` 之后调用，
+    ///    此刻 20 个 canvas 刚挂上 DOM，**浏览器还没重排**，
+    ///    `.doc-body` 的 `scrollHeight` 仍等于 `clientHeight`（都是 800），
+    ///    判定"不可滚动"而被跳过，又一路退到 `#screen` → 视口再变整篇文档
+    ///    → 首屏画出来的是中间那几页（按到视口中心距离排序）。
+    ///
+    /// 现在改用 `getBoundingClientRect()` 直接量容器在视口中的位置。
+    /// 该调用会**强制同步布局**（flush pending layout），不依赖重排是否已发生；
+    /// 同时"谁在滚动"这件事被彻底绕开 —— 无论 scrollTop 落在哪一层，
+    /// 容器内容顶部的屏幕坐标都会如实反映滚动量。
+    fn lazy_view_range(&self) -> Option<(f64, f64)> {
+        let window = web_sys::window()?;
+        let document = window.document()?;
+        let container = document.get_element_by_id(&self.container_id)?;
+
+        // 容器内容顶边在视口中的 y 坐标（会随任意祖先滚动而移动）
+        // Element 本身没有 getBoundingClientRect，需转成 HtmlElement
+        let cont_rect = container
+            .clone()
+            .dyn_into::<web_sys::HtmlElement>()
+            .ok()?
+            .get_bounding_client_rect();
+        let cont_top = cont_rect.top();
+
+        // 窗口可视区（屏幕坐标）
+        let mut vis_top = 0.0f64;
+        let mut vis_bottom = window.inner_height().ok()?.as_f64()?;
+
+        // 沿祖先链收紧：祖先元素的盒边界之外的内容看不见。
+        // 例：`.doc-body` 高 800、窗口高 1000，真正可见的只有中间 800。
+        let mut cur = container.parent_element();
+        let mut guard = 0;
+        while let Some(el) = cur {
+            guard += 1;
+            if guard > 16 {
+                break;
+            }
+            if let Ok(html_el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
+                let r = html_el.get_bounding_client_rect();
+                if r.height() > 0.0 {
+                    vis_top = vis_top.max(r.top());
+                    vis_bottom = vis_bottom.min(r.bottom());
+                }
+            }
+            cur = el.parent_element();
+        }
+        if vis_bottom <= vis_top {
+            return None;
+        }
+
+        // 换成"相对容器内容顶部"的坐标
+        let view_top = (vis_top - cont_top).max(0.0);
+        let view_bottom = (vis_bottom - cont_top).max(view_top);
+
+        let top = (view_top - LAZY_MARGIN_PX).max(0.0);
+        let mut bottom = view_bottom + LAZY_MARGIN_PX;
+
+        // 【兜底】视口高度不该接近整篇文档。若真算出这种结果（说明上面某步
+        // 仍然失真），宁可只画首屏，也不要把全篇都渲染一遍 —— 那正是惰性
+        // 渲染要避免的开销。首屏取"前一页半"。
+        let total_h: f64 = self
+            .layout
+            .iter()
+            .map(|l| l.target_h as f64 + PAGE_GAP as f64)
+            .sum();
+        if total_h > 0.0 && (bottom - top) > total_h * 0.6 {
+            let first_h = self.layout.first().map(|l| l.target_h as f64).unwrap_or(842.0);
+            bottom = first_h * 1.5 + LAZY_MARGIN_PX;
+        }
+
+        Some((top, bottom))
+    }
+
+    /// 页面在文档中的纵向范围 `(top, bottom)`（含页间距按页高均摊后的近似值）。
+    ///
+    /// 与 `create_page_canvas` 设置的样式保持一致：
+    /// 每页 `height: target_h px` + `margin-bottom: PAGE_GAP px`（末页无外边距）。
+    fn page_doc_range(&self, page_idx: u32) -> Option<(f64, f64)> {
+        let layout = self.layout.get(page_idx as usize)?;
+        let mut top = 0.0;
+        for i in 0..page_idx {
+            let l = self.layout.get(i as usize)?;
+            top += l.target_h as f64 + PAGE_GAP as f64;
+        }
+        let bottom = top + layout.target_h as f64;
+        Some((top, bottom))
+    }
+
+    /// 惰性渲染主逻辑：只为"可视区附近且尚未绘制"的页面真正渲染位图。
+    ///
+    /// 要求 `self.layout` 已填好、占位 canvas 已创建。
+    /// 返回本次实际渲染的页数。
+    fn render_visible_pdf_pages(&mut self, doc_state: &DocState) -> Result<usize, JsValue> {
+        let pdfium = get_pdfium()?;
+        let document = pdfium
+            .load_pdf_from_byte_slice(&doc_state.raw_data, None)
+            .map_err(|e| JsValue::from_str(&format!("PDF 加载失败: {}", e)))?;
+        self.render_visible_pdf_pages_with(&document, doc_state)
+    }
+
+    /// `render_visible_pdf_pages` 的实现体，文档由调用方提供以复用解析结果。
+    fn render_visible_pdf_pages_with(
+        &mut self,
+        document: &pdfium_render::prelude::PdfDocument,
+        doc_state: &DocState,
+    ) -> Result<usize, JsValue> {
+        let Some((view_top, view_bottom)) = self.lazy_view_range() else {
+            // 拿不到视口信息时退化为"渲染第一页", 保证至少能看到内容
+            return self.paint_pdf_page_batch_with(document, doc_state, &[0]);
+        };
+
+        // 挑出可视区附近且未绘制的页
+        let mut candidates: Vec<u32> = Vec::new();
+        for idx in 0..self.layout.len() as u32 {
+            if self.painted.contains(&idx) {
+                continue;
+            }
+            if let Some((top, bottom)) = self.page_doc_range(idx) {
+                // 与视口有交集即命中（已含 LAZY_MARGIN_PX 余量）
+                if bottom >= view_top && top <= view_bottom {
+                    candidates.push(idx);
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        // 优先靠近视口中心的页：按"页中心到视口中心距离"排序，并限制单批数量
+        let view_center = (view_top + view_bottom) / 2.0;
+        candidates.sort_by(|a, b| {
+            let ca = self.page_doc_range(*a).map(|(t, b2)| (t + b2) / 2.0).unwrap_or(0.0);
+            let cb = self.page_doc_range(*b).map(|(t, b2)| (t + b2) / 2.0).unwrap_or(0.0);
+            (ca - view_center).abs().partial_cmp(&(cb - view_center).abs()).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        candidates.truncate(LAZY_MAX_PER_BATCH);
+
+        self.paint_pdf_page_batch_with(document, doc_state, &candidates)
+    }
+
+    /// 真正把指定页渲染成位图并写入对应的占位 canvas。
+    ///
+    /// `preloaded` 允许复用调用方已加载好的 `PdfDocument`，避免同一份 PDF
+    /// 被 PDFium 解析两次（实测 5.5MB / 68 页文档单次加载 ~100-150ms）。
+    fn paint_pdf_page_batch(&mut self, doc_state: &DocState, pages: &[u32]) -> Result<usize, JsValue> {
+        let pdfium = get_pdfium()?;
+        let t_reload0 = js_sys::Date::now();
+        let document = pdfium
+            .load_pdf_from_byte_slice(&doc_state.raw_data, None)
+            .map_err(|e| JsValue::from_str(&format!("PDF 加载失败: {}", e)))?;
+        profile_log("按需绘制时重新载入 PDFium 文档", js_sys::Date::now() - t_reload0);
+        self.paint_pdf_page_batch_with(&document, doc_state, pages)
+    }
+
+    /// `paint_pdf_page_batch` 的实现体，文档由调用方提供。
+    fn paint_pdf_page_batch_with(
+        &mut self,
+        document: &pdfium_render::prelude::PdfDocument,
+        doc_state: &DocState,
+        pages: &[u32],
+    ) -> Result<usize, JsValue> {
+        if pages.is_empty() {
+            return Ok(0);
+        }
+
+        let window = web_sys::window().ok_or(JsValue::from_str("无 window"))?;
+        let document_js = window.document().ok_or(JsValue::from_str("无 document"))?;
+
+        let mut painted_count = 0usize;
+        for &idx in pages {
+            let Some(layout) = self.layout.get(idx as usize).copied() else {
+                continue;
+            };
+            let Some(el) = document_js.get_element_by_id(&self.canvas_id(idx)) else {
+                continue;
+            };
+            let Ok(canvas) = el.dyn_into::<HtmlCanvasElement>() else {
+                continue;
+            };
+            let Ok(page) = document.pages().get(idx as i32) else {
+                continue;
+            };
+            web_sys::console::log_1(
+                &format!("[lazy] 渲染 page[{}] target={}x{}", idx, layout.target_w, layout.target_h).into(),
+            );
+            self.render_page_to_canvas(&page, &canvas, layout.target_w, layout.target_h, idx, doc_state)?;
+            self.painted.insert(idx);
+            painted_count += 1;
+        }
+        Ok(painted_count)
+    }
+
+    fn canvas_id(&self, page_idx: u32) -> String {
+        format!("__pg_{}_p{}", self.container_id, page_idx)
+    }
+
+    /// 预排版 PDF 全部页面 — 只为每页创建**占位** canvas（不渲染位图）。
+    ///
+    /// 占位 canvas 的作用是撑出正确的滚动高度并占住版面位置，
+    /// 位图由 `render_visible_pdf_pages` 在需要时按需填充。
+    /// 这样打开 100 页文档时不需要一次性渲染 100 张位图。
+    fn render_all_pdf_pages(&mut self, doc_state: &DocState) -> Result<(), JsValue> {
         web_sys::console::log_1(&format!("[render_pdf] START raw_data_len={}", doc_state.raw_data.len()).into());
 
         let pdfium = get_pdfium()?;
         web_sys::console::log_1(&format!("[render_pdf] PDFium instance obtained").into());
 
+        let t_load0 = js_sys::Date::now();
         // 只加载一次 PDF
         // 用 byte_slice 版本：byte_vec 版本会先把整份文档克隆进 WASM 堆
         // （含数 MB 内嵌字体流时是纯粹的额外开销与 GC 压力）。
@@ -305,6 +567,7 @@ impl RenderEngine {
                 web_sys::console::log_1(&format!("[render_pdf] PDF 加载失败: {}", e).into());
                 JsValue::from_str(&format!("PDF 加载失败: {}", e))
             })?;
+        profile_log("PDFium 载入文档", js_sys::Date::now() - t_load0);
         web_sys::console::log_1(&format!("[render_pdf] PDF loaded successfully").into());
 
         let page_count = document.pages().len() as u32;
@@ -324,36 +587,83 @@ impl RenderEngine {
         let container_h_for_fit = (container.client_height() as f64).max(600.0);
         web_sys::console::log_1(&format!("[render_pdf] container_w={} container_h={}", container_w, container_h_for_fit).into());
 
-        // 预计算每页的渲染尺寸
-        let mut page_sizes: Vec<(f64, f64, i32, i32)> = Vec::new();
+        // 预计算每页版面 { page_w, page_h, target_w, target_h }
+        //
+        // 【性能关键】用 `pages.page_size(i)` 而非 `pages.get(i)`。
+        // `get()` 会 FPDF_LoadPage 真正加载页面（解析内容流、资源、字体），
+        // 只为拿宽高却付出整页解析的代价。实测 68 页文档 263ms。
+        // `page_size()` 走 FPDF_GetPageSizeByIndexF，只读页对象的 /MediaBox，
+        // 不加载页面内容，通常把这一步压到个位数毫秒。
+        let t_layout0 = js_sys::Date::now();
+        self.layout.clear();
+        self.layout.reserve(page_count as usize);
         for i in 0..page_count {
-            if let Ok(page) = document.pages().get(i as i32) {
-                let pw = page.width().value as f64;
-                let ph = page.height().value as f64;
+            if let Ok(rect) = document.pages().page_size(i as i32) {
+                // 注意 pdfium-render 的 PdfRect 构造把 width/height 传反了（见其源码），
+                // 这里按实际语义取：rect.width() 是横向、rect.height() 是纵向。
+                let pw = rect.width().value as f64;
+                let ph = rect.height().value as f64;
                 let (tw, th) = self.calc_render_size(pw, ph, container_w, container_h_for_fit);
-                web_sys::console::log_1(&format!("[render_pdf] page[{}] pdf_size={:.1}x{:.1} → target={}x{}", i, pw, ph, tw, th).into());
-                page_sizes.push((pw, ph, tw, th));
+                web_sys::console::log_1(
+                    &format!("[layout] page[{}] pdf={:.1}x{:.1} → {}x{}", i, pw, ph, tw, th).into(),
+                );
+                self.layout.push(PageLayout {
+                    page_w: pw,
+                    page_h: ph,
+                    target_w: tw,
+                    target_h: th,
+                });
+            } else {
+                // 单页读取失败仍要占位, 否则后续页的纵向位置会整体上移
+                self.layout.push(PageLayout {
+                    page_w: 595.0,
+                    page_h: 842.0,
+                    target_w: 595,
+                    target_h: 842,
+                });
             }
         }
 
-        // 逐页渲染
+        profile_log(&format!("计算 {} 页版面", page_count), js_sys::Date::now() - t_layout0);
+
+        // 为全部页面创建占位 canvas（撑出滚动高度，但不渲染位图）
+        let t_canvas0 = js_sys::Date::now();
         for i in 0..page_count {
-            let (_pw, _ph, target_w, target_h) = page_sizes[i as usize];
-            let canvas = self.create_page_canvas(i, target_w, target_h, page_count)?;
-
-            let page = document.pages().get(i as i32)
-                .map_err(|e| JsValue::from_str(&format!("页面 {} 不存在: {}", i, e)))?;
-
-            web_sys::console::log_1(&format!("[render_pdf] rendering page[{}] target={}x{}", i, target_w, target_h).into());
-            self.render_page_to_canvas(&page, &canvas, target_w, target_h, i, doc_state)?;
-            web_sys::console::log_1(&format!("[render_pdf] page[{}] done", i).into());
+            let layout = self.layout[i as usize];
+            self.create_page_canvas(i, layout.target_w, layout.target_h, page_count)?;
         }
+        profile_log(&format!("创建 {} 个占位 canvas", page_count), js_sys::Date::now() - t_canvas0);
 
-        web_sys::console::log_1(&format!("[render_pdf] ALL {} pages rendered", page_count).into());
+        // 只为可视区附近的页面真正渲染位图。
+        // 【性能关键】直接把上面这份 document 传下去复用 —— 不要 drop 掉再重新
+        // load_pdf_from_byte_slice，否则同一份 PDF 被 PDFium 解析两次
+        // （5.5MB / 68 页文档实测多花 94-160ms）。
+        let painted = self.render_visible_pdf_pages_with(&document, doc_state)?;
+        web_sys::console::log_1(
+            &format!(
+                "[render_pdf] 预排版 {} 页完成, 本次实际渲染 {} 页 (惰性渲染)",
+                page_count, painted
+            )
+            .into(),
+        );
+
         Ok(())
     }
 
-    /// 为一页创建 canvas 元素
+    /// 为一页创建**占位** canvas。
+    ///
+    /// ## 为什么后备缓冲只给 1×1
+    ///
+    /// CSS 的 `width/height` 决定布局尺寸（撑出滚动高度、占住版面），
+    /// 而 `canvas.width/height` 决定**后备位图内存** = `w * h * 4` 字节。
+    ///
+    /// 两者本来可以分离。早先这里也把后备缓冲设成真实尺寸，
+    /// 结果 68 页文档一打开就分配 `68 * 595 * 841 * 4 ≈ 129.8 MB`，
+    /// 浏览器要为这 130MB 位图做合成准备，打开耗时凭空多出 100~200ms
+    /// （表现为 `requestAnimationFrame` 迟迟不回调）。
+    ///
+    /// 占位阶段根本不需要像素，给 1×1 即可；真正要画这一页时，
+    /// `render_page_to_canvas` 会先把后备缓冲扩到真实尺寸再 `putImageData`。
     fn create_page_canvas(&self, page_idx: u32, w: i32, h: i32, total_pages: u32) -> Result<HtmlCanvasElement, JsValue> {
         let window = web_sys::window().ok_or(JsValue::from_str("无 window"))?;
         let document = window.document().ok_or(JsValue::from_str("无 document"))?;
@@ -363,19 +673,18 @@ impl RenderEngine {
             .ok_or_else(|| JsValue::from_str(&format!("找不到容器 #{}", self.container_id)))?;
 
         let canvas_id = format!("__pg_{}_p{}", self.container_id, page_idx);
+        let margin_bottom = if page_idx + 1 < total_pages { PAGE_GAP } else { 0 };
+        let style = format!(
+            "display: block; margin: 0 auto {}px auto; width: {}px; height: {}px;{}",
+            margin_bottom, w, h, PLACEHOLDER_BG
+        );
 
-        // 如果已存在则复用
+        // 如果已存在则复用（保持 1×1 后备缓冲，别在这里撑大）
         if let Some(existing) = document.get_element_by_id(&canvas_id) {
             let canvas: HtmlCanvasElement = existing
                 .dyn_into()
                 .map_err(|_| JsValue::from_str("元素不是 canvas"))?;
-            canvas.set_width(w as u32);
-            canvas.set_height(h as u32);
-            let margin_bottom = if page_idx + 1 < total_pages { PAGE_GAP } else { 0 };
-            canvas.set_attribute("style", &format!(
-                "display: block; margin: 0 auto {}px auto; width: {}px; height: {}px;",
-                margin_bottom, w, h
-            ))?;
+            canvas.set_attribute("style", &style)?;
             return Ok(canvas);
         }
 
@@ -386,14 +695,10 @@ impl RenderEngine {
             .map_err(|_| JsValue::from_str("类型转换失败"))?;
 
         canvas.set_id(&canvas_id);
-        canvas.set_width(w as u32);
-        canvas.set_height(h as u32);
-
-        let margin_bottom = if page_idx + 1 < total_pages { PAGE_GAP } else { 0 };
-        canvas.set_attribute("style", &format!(
-            "display: block; margin: 0 auto {}px auto; width: {}px; height: {}px;",
-            margin_bottom, w, h
-        ))?;
+        // 占位：1×1 后备缓冲，仅靠 CSS 尺寸撑版面
+        canvas.set_width(1);
+        canvas.set_height(1);
+        canvas.set_attribute("style", &style)?;
 
         // 设置 data-page 属性方便 JS 识别
         canvas.set_attribute("data-page", &page_idx.to_string())?;
@@ -1140,6 +1445,17 @@ impl RenderEngine {
     // ============================================================
     // 缩放控制
     // ============================================================
+
+    /// 惰性渲染入口 — 滚动后补画当前可视区附近的页面。
+    ///
+    /// 只处理 PDF：OFD 走 Canvas2D 矢量绘制，本身很快，仍一次性画完。
+    /// 返回本次实际渲染的页数（0 表示无需渲染，调用方可据此省掉后续同步）。
+    pub fn render_visible_pages(&mut self, doc_state: &DocState) -> Result<usize, JsValue> {
+        if doc_state.doc_type != DocType::Pdf || self.layout.is_empty() {
+            return Ok(0);
+        }
+        self.render_visible_pdf_pages(doc_state)
+    }
 
     pub fn zoom_in(&mut self) {
         self.config.zoom = (self.config.zoom * 1.2).min(5.0);

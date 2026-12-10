@@ -149,4 +149,6 @@ OFD_Plugin.AddTrustAnchor(pemOrB64);
 | 加载路径重复解析 | 打开一次 PDF 解析 4 遍（签章/字体/页面尺寸/加载），单页文档多花数百毫秒 | 只解析一次 `lopdf::Document`，把页数传给 `load_file_with_page_count`、把 `Document` 所有权交给 `preprocess_pdf_for_cjk_with_doc` 复用 |
 | 全量渲染跑两遍 | `LoadFile` 按默认 FitWidth 渲染一次，前端随后 `SetPageMode(1,100)` 又渲染一次，打开耗时翻倍 | ① `set_page_mode` 返回配置是否真变化，未变则跳过；② 前端先 `SetPageMode` 再 `LoadFile`（文档未打开时只更新配置） |
 | `DW 1000` 缺 `/W` | 所有字形按 1000 算宽，空格/标点等 500 宽字符变宽，文字整体右移 | 必须从 `charset → CID→GID → hmtx` 生成 `/W`；注意 NotoSansSC 的 **CID ≠ GID**（gid=372 后分叉），不能直接拿 CID 当 hmtx 下标 |
+| 视口算成整篇文档 | 惰性渲染首屏画的是**第 7-12 页**而非第 0 页（100 页文档会挑中间那几页） | ① 滚动容器不一定是 canvas 容器（`#screen` 是 `overflow:visible`，`scrollTop` 恒 0 而 `clientHeight` 等于内容总高）；② 更隐蔽的是**重排未发生**：紧跟 `appendChild` 之后读 `scrollHeight` 还是旧值（等于 `clientHeight`），"可滚动"判定失败继续向上退。正解是用 `getBoundingClientRect()` 量容器顶边屏幕坐标（强制同步布局），彻底绕开"谁在滚动" |
+| `web-sys` 缺 `DomRect` | `get_bounding_client_rect` 编译报 `no method named ...`，即使已开 `HtmlElement` | `Cargo.toml` 的 `web-sys` features 必须显式加 `"DomRect"`；另注意 `dyn_into` 会**消费** `Element`，后续再用需 `clone()` |
 | wasm-pack Windows | 偶发 "failed to create temp dir" | 不要覆盖 `TEMP` 环境变量，直接重试 |

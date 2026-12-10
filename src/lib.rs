@@ -786,6 +786,32 @@ pub async fn set_page_mode(mode: i32, param: i32) {
     }
 }
 
+/// 惰性渲染：补画当前可视区附近的页面。
+///
+/// 打开文档时只为可视页渲染位图，其余页仅留占位 canvas 撑出滚动高度。
+/// JS 在滚动/翻页/缩放后调用本函数补画。
+///
+/// 返回实际渲染的页数：0 表示可视区已全部画完，调用方无需再做后续同步。
+#[wasm_bindgen]
+pub async fn render_visible_pages() -> u32 {
+    with_engine(|engine| {
+        // 分别借用两个不同字段：`doc`（不可变，提供文档状态）与
+        // `render`（可变，记录已绘页），Rust 的字段级借用分离允许这样做，
+        // 因此无需为了绕开借用冲突而克隆整份文档字节。
+        let doc_state = &engine.doc.state;
+        if !doc_state.is_opened || doc_state.raw_data.is_empty() {
+            return 0;
+        }
+        match engine.render.render_visible_pages(doc_state) {
+            Ok(n) => n as u32,
+            Err(e) => {
+                web_sys::console::error_1(&format!("[lazy] 渲染失败: {:?}", e).into());
+                0
+            }
+        }
+    })
+}
+
 /// 设置当前页
 #[wasm_bindgen]
 pub async fn set_curr_page(page: u32) {

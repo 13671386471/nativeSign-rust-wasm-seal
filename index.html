@@ -1077,6 +1077,33 @@
             }
             currentPage = pageIdx;
             updatePageInfo(pageIdx, totalPages);
+            // 目标页可能尚未渲染（惰性渲染），滚过去之后立刻补画
+            requestLazyRender();
+        }
+
+        /// 惰性渲染调度器
+        /// ------------------------------------------------------------
+        /// 打开文档时只渲染可视区附近的页, 其余页只有占位 canvas。
+        /// 滚动/翻页/缩放后调用引擎补画。用 rAF 节流 + 单飞标记,
+        /// 避免连续滚动时堆积大量调用。
+        let __lazyPending = false;
+        let __lazyRaf = 0;
+
+        function requestLazyRender() {
+            if (__lazyRaf) return;
+            __lazyRaf = requestAnimationFrame(async function() {
+                __lazyRaf = 0;
+                if (__lazyPending) return;
+                if (!window.OFD_Plugin || typeof window.OFD_Plugin.RenderVisiblePages !== 'function') return;
+                __lazyPending = true;
+                try {
+                    await window.OFD_Plugin.RenderVisiblePages();
+                } catch (e) {
+                    console.warn('[lazy] 补画失败:', e && e.message);
+                } finally {
+                    __lazyPending = false;
+                }
+            });
         }
 
         /// Rust 调用: 所有页面渲染完成后重新绑定
@@ -1123,6 +1150,8 @@
                     currentPage = vis;
                     document.getElementById('pageInput').value = vis + 1;
                 }
+                // 滚到哪里就补画到哪里（惰性渲染）
+                requestLazyRender();
             }, { passive: true });
 
             // 键盘: PageDown/PageUp 平滑滚动一页
