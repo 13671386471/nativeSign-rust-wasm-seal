@@ -760,6 +760,11 @@ fn parse_text_object(
     let mut in_text_code = false;
     let mut current_x = 0.0f64;
     let mut current_y = 0.0f64;
+    // 对象原点。标准 OFD 用 Boundary + CTM 平移; 遗留/简化实现 (如部分国内转换工具)
+    // 则在 TextObject 下直接放 <X>/<Y> 子元素表示原点。两种情况都要记住原点,
+    // 因为 TextCode 的 X/Y 是**相对原点的偏移**, 不能直接覆盖当前位置。
+    let mut origin_x = 0.0f64;
+    let mut origin_y = 0.0f64;
     let mut delta_x_arr: Vec<f64> = Vec::new();
     let mut delta_y_arr: Vec<f64> = Vec::new();
 
@@ -797,12 +802,16 @@ fn parse_text_object(
                     "TextCode" => {
                         in_text_code = true;
                         current_text_elem.clear();
-                        current_x = attr_val(e, r, "X")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(current_x);
-                        current_y = attr_val(e, r, "Y")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(current_y);
+                        // ⚠️ TextCode 的 X/Y 是**相对对象原点**的偏移, 不是绝对坐标。
+                        // 旧实现直接 `current_x = X` 覆盖, 导致遗留格式文档
+                        // (TextObject 下用 <X>/<Y> 子元素给原点) 的所有文字都被画到 (0,0),
+                        // 全部挤在页面左上角一行。
+                        if let Some(v) = attr_val(e, r, "X").and_then(|s| s.parse::<f64>().ok()) {
+                            current_x = origin_x + v;
+                        }
+                        if let Some(v) = attr_val(e, r, "Y").and_then(|s| s.parse::<f64>().ok()) {
+                            current_y = origin_y + v;
+                        }
                         if let Some(dx) = attr_val(e, r, "DeltaX") {
                             delta_x_arr = parse_num_array(&dx);
                         }
@@ -923,11 +932,15 @@ fn parse_text_object(
                         }
                         "X" => {
                             if let Ok(val) = trimmed.parse::<f64>() {
+                                // 遗留格式: <X>/<Y> 是对象原点 (CTM 通常是 identity),
+                                // TextCode 的 X/Y 相对它偏移。
+                                origin_x = val;
                                 current_x = val;
                             }
                         }
                         "Y" => {
                             if let Ok(val) = trimmed.parse::<f64>() {
+                                origin_y = val;
                                 current_y = val;
                             }
                         }

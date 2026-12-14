@@ -1,0 +1,1173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>设计稿 · 点聚版式文档签章引擎（全屏阅读版）</title>
+<style>
+  :root{
+    --bg:#eceff4;
+    --surface:#ffffff;
+    --ink:#0f172a;
+    --ink-2:#475569;
+    --ink-3:#8b98ac;
+    --line:#e6eaf0;
+    --line-2:#eef1f5;
+    --brand:#2563eb;
+    --brand-weak:#eff4ff;
+    --shadow-1:0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.10);
+    --shadow-2:0 2px 6px rgba(16,24,40,.06), 0 12px 32px rgba(16,24,40,.10);
+    --shadow-3:0 8px 16px rgba(16,24,40,.08), 0 24px 60px rgba(16,24,40,.18);
+    --radius:10px;
+  }
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{height:100%;}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--bg); color:var(--ink);
+    -webkit-font-smoothing:antialiased;
+    overflow:hidden;
+  }
+  button{font-family:inherit;}
+  ::-webkit-scrollbar{width:10px;height:10px;}
+  ::-webkit-scrollbar-thumb{background:#cbd4e0;border-radius:6px;border:2px solid var(--bg);}
+  ::-webkit-scrollbar-thumb:hover{background:#b3bfd0;}
+  ::-webkit-scrollbar-track{background:transparent;}
+
+  /* ============ 顶栏 ============ */
+  .topbar{
+    height:56px; flex:0 0 56px;
+    display:flex; align-items:center; gap:12px;
+    padding:0 16px;
+    background:var(--surface);
+    border-bottom:1px solid var(--line);
+    position:relative; z-index:30;
+  }
+  .brand{display:flex;align-items:center;gap:9px;padding-right:4px;flex:0 0 auto;}
+  .logo{
+    width:28px;height:28px;border-radius:8px;
+    background:linear-gradient(140deg,#3b82f6,#1d4ed8);
+    display:grid;place-items:center;color:#fff;
+    box-shadow:0 2px 6px rgba(37,99,235,.35);
+  }
+  .brand-text{display:flex;flex-direction:column;line-height:1.15;}
+  .brand-text b{font-size:13px;font-weight:650;letter-spacing:.2px;}
+  .brand-text span{font-size:10px;color:var(--ink-3);letter-spacing:.4px;text-transform:uppercase;}
+
+  .divider{width:1px;height:22px;background:var(--line);flex:0 0 auto;}
+
+  .doc-chip{
+    display:flex;align-items:center;gap:8px;
+    height:32px;padding:0 10px 0 9px;border-radius:8px;
+    background:#f7f9fc;border:1px solid var(--line);
+    min-width:0;
+  }
+  .doc-chip .fname{
+    font-size:13px;font-weight:500;color:var(--ink);
+    max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+
+  /* 顶栏「N 枚签章」按钮 —— 点击展开签章列表 */
+  .seal-badge{
+    display:inline-flex;align-items:center;gap:5px;
+    height:24px;padding:0 8px 0 7px;border-radius:99px;
+    background:#fdecec;border:1px solid #f8d5d5;
+    color:#c92a2a;font-size:11.5px;font-weight:600;
+    cursor:pointer;transition:all .16s ease;
+    font-family:inherit;
+  }
+  .seal-badge:hover{background:#fbdcdc;border-color:#f3c0c0;}
+  .seal-badge.open{background:#f8d4d4;border-color:#eeb2b2;box-shadow:0 0 0 3px rgba(220,38,38,.10);}
+  .seal-badge .d{width:5px;height:5px;border-radius:50%;background:#e03e3e;display:block;flex:0 0 auto;}
+  .seal-badge .caret{
+    width:9px;height:9px;flex:0 0 auto;transition:transform .18s ease;opacity:.7;
+  }
+  .seal-badge.open .caret{transform:rotate(180deg);}
+
+  .spacer{flex:1 1 auto;}
+
+  .actions{display:flex;align-items:center;gap:8px;}
+
+  .btn{
+    height:32px;padding:0 13px;border-radius:7px;
+    border:1px solid var(--line);
+    background:var(--surface);color:var(--ink-2);
+    font-size:13px;font-weight:500;cursor:pointer;
+    display:inline-flex;align-items:center;gap:6px;
+    transition:all .16s ease;
+    white-space:nowrap;
+  }
+  .btn:hover{border-color:#c9d4e3;background:#f8fafc;color:var(--ink);}
+  .btn:active{transform:translateY(.5px);}
+  .btn.primary{
+    background:var(--brand);border-color:var(--brand);color:#fff;
+    box-shadow:0 1px 2px rgba(37,99,235,.3);
+  }
+  .btn.primary:hover{background:#1d4ed8;border-color:#1d4ed8;box-shadow:0 3px 10px rgba(37,99,235,.32);}
+  .btn.ghost{border-color:transparent;background:transparent;}
+  .btn.ghost:hover{background:#f1f5f9;}
+
+  .icon-btn{
+    width:32px;height:32px;border-radius:7px;
+    border:1px solid transparent;background:transparent;
+    display:grid;place-items:center;cursor:pointer;color:var(--ink-2);
+    transition:all .16s ease;position:relative;
+  }
+  .icon-btn:hover{background:#f1f5f9;color:var(--ink);}
+  .icon-btn.accent{border-color:#c7d7fb;background:var(--brand-weak);color:var(--brand);}
+  .icon-btn.accent:hover{background:#e3edff;}
+  .icon-btn .dot{
+    position:absolute;top:5px;right:5px;width:6px;height:6px;border-radius:50%;
+    background:#f59e0b;box-shadow:0 0 0 2px #fff;
+  }
+
+  /* ============ 阅读区 ============ */
+  .app{display:flex;flex-direction:column;height:100%;}
+
+  .viewer{
+    position:relative;flex:1 1 auto;min-height:0;
+    overflow:auto;
+    background:
+      radial-gradient(1200px 400px at 50% -80px, #f6f8fc 0%, transparent 70%),
+      var(--bg);
+    scroll-behavior:smooth;
+  }
+  .page-stack{padding:26px 0 88px;display:flex;flex-direction:column;align-items:center;gap:22px;}
+
+  .page{
+    width:800px;flex:0 0 auto;
+    background:#fff;border-radius:3px;
+    box-shadow:var(--shadow-2);
+    padding:54px 62px 62px;
+    position:relative;
+    zoom:var(--zoom,1);
+  }
+
+  /* —— 文档排版（占位内容，模拟真实合同）—— */
+  .doc-brand{display:flex;align-items:center;gap:10px;margin-bottom:6px;}
+  .doc-brand .mk{
+    width:34px;height:34px;border-radius:50%;
+    background:radial-gradient(circle at 35% 30%,#3aa17e,#0b6b4f);
+    display:grid;place-items:center;color:#fff;font-size:15px;font-weight:700;
+    box-shadow:inset 0 0 0 2px rgba(255,255,255,.55);
+  }
+  .doc-brand .co{font-size:15px;font-weight:700;color:#0b6b4f;letter-spacing:.5px;}
+  .doc-brand .en{font-size:7.5px;letter-spacing:1.4px;color:#4b8c74;text-transform:uppercase;}
+  .doc-title{
+    text-align:center;font-size:19px;font-weight:700;letter-spacing:7px;
+    margin:14px 0 4px;color:#16233a;
+  }
+  .doc-title-rule{width:100%;height:2px;background:#0b6b4f;margin:10px 0 16px;opacity:.85;}
+
+  .meta-line{
+    display:flex;justify-content:space-between;gap:20px;
+    font-size:11px;color:#334155;margin-bottom:14px;
+  }
+  .meta-line b{font-weight:600;color:#0f172a;}
+
+  table.doc-table{width:100%;border-collapse:collapse;font-size:10.5px;color:#233045;}
+  table.doc-table td{border:1px solid #9aa7b8;padding:7px 9px;vertical-align:middle;line-height:1.5;}
+  table.doc-table td.k{background:#f4f7fa;color:#3d4b60;width:112px;font-weight:600;text-align:center;}
+  table.doc-table td.v{min-height:26px;}
+  table.doc-table td.amount{font-weight:700;color:#0f172a;}
+  .doc-note{margin-top:14px;font-size:10px;color:#5b6b80;line-height:1.75;max-width:330px;}
+
+  .doc-body-text{font-size:11.5px;color:#2a3648;line-height:2;}
+  .doc-body-text h4{font-size:12px;font-weight:700;margin:16px 0 6px;color:#16233a;}
+  .doc-body-text p{text-indent:2em;}
+
+  .doc-signrow{
+    margin-top:40px;display:flex;justify-content:space-between;
+    font-size:11px;color:#334155;line-height:2.1;
+  }
+
+  /* 印章（可点击，定位到签章详情） */
+  .seal-spot{
+    position:absolute;right:34px;bottom:8px;width:104px;height:104px;
+    transform:rotate(-9deg);
+    opacity:.82;
+    mix-blend-mode:multiply;
+    cursor:pointer;
+    transition:opacity .2s ease;
+  }
+  .seal-spot svg{width:100%;height:100%;display:block;}
+  .seal-spot:hover{opacity:1;}
+  .seal-spot::before{
+    content:"";position:absolute;inset:-6px;border-radius:50%;
+    border:1.5px dashed rgba(200,30,30,0);
+    transition:border-color .18s ease;
+    pointer-events:none;
+  }
+  .seal-spot:hover::before{border-color:rgba(200,30,30,.5);}
+  .seal-spot::after{
+    content:"";position:absolute;inset:-6px;border-radius:50%;
+    border:2px solid rgba(220,38,38,.9);
+    opacity:0;pointer-events:none;
+  }
+  .seal-spot.flash::after{animation:sealPulse 1.6s ease-out 2;}
+  @keyframes sealPulse{
+    0%{transform:scale(1);opacity:.85;}
+    100%{transform:scale(1.4);opacity:0;}
+  }
+
+  /* 页内「已签章」角标 */
+  .page-flag{
+    position:absolute;top:13px;right:15px;z-index:2;
+    display:inline-flex;align-items:center;gap:4px;
+    height:20px;padding:0 7px;border-radius:99px;
+    background:#fdecec;border:1px solid #f7d4d4;color:#c92a2a;
+    font-size:10px;font-weight:600;line-height:1;
+    cursor:pointer;opacity:.75;transition:all .16s ease;
+  }
+  .page-flag:hover{opacity:1;background:#fbdcdc;}
+  .page-flag .d{width:4px;height:4px;border-radius:50%;background:#e03e3e;}
+
+  .page-foot{
+    position:absolute;left:0;right:0;bottom:22px;text-align:center;
+    font-size:9.5px;color:#94a3b8;letter-spacing:.5px;
+  }
+
+  /* 签署页信息块 */
+  .verify-block{
+    margin-top:22px;padding:14px 16px 14px 16px;border-radius:7px;
+    background:#f7faf8;border:1px solid #e2ece7;
+    font-size:10px;color:#3d5a4d;line-height:1.9;
+  }
+  .verify-block b{color:#0b6b4f;font-weight:600;}
+  .verify-block .row{display:flex;justify-content:space-between;gap:16px;}
+
+  /* 签署页专用：给印章留出落位空间 */
+  .sign-area{
+    position:relative;min-height:180px;margin-top:26px;
+    display:flex;justify-content:space-between;
+    font-size:11px;color:#334155;line-height:2.1;
+  }
+  .sign-area .party{width:46%;}
+
+  /* 印章在签署区内相对定位：落在对应签署方一侧、签名线下方 */
+  .sign-area .seal-spot{
+    right:auto;bottom:auto;
+    width:104px;height:104px;
+  }
+  .seal-spot.on-buyer{left:26px;bottom:-6px;}
+  .seal-spot.on-seller{right:32px;bottom:-6px;}
+  .seal-spot.on-both{left:50%;bottom:-10px;margin-left:-52px;}
+
+  /* ============ 左侧悬浮工具轨 ============ */
+  .toolrail{
+    position:fixed;left:16px;top:50%;transform:translateY(-50%);
+    display:flex;flex-direction:column;gap:2px;padding:6px;
+    background:rgba(255,255,255,.92);
+    backdrop-filter:blur(10px);
+    border:1px solid rgba(226,232,240,.9);
+    border-radius:12px;box-shadow:var(--shadow-2);
+    z-index:20;
+  }
+  .toolrail button{
+    width:36px;height:36px;border:none;border-radius:8px;background:transparent;
+    display:grid;place-items:center;cursor:pointer;color:#5b6b80;
+    transition:all .15s ease;position:relative;
+  }
+  .toolrail button:hover{background:var(--brand-weak);color:var(--brand);}
+  .toolrail button:disabled{opacity:.34;cursor:default;background:transparent;color:#5b6b80;}
+  .toolrail .sep{height:1px;background:var(--line);margin:4px 6px;}
+  .toolrail .rail-dot{
+    position:absolute;top:4px;right:4px;
+    min-width:14px;height:14px;padding:0 3px;border-radius:99px;
+    background:#e03e3e;color:#fff;font-size:9px;font-weight:700;line-height:14px;
+    text-align:center;box-shadow:0 0 0 2px #fff;
+  }
+  .toolrail button::after{
+    content:attr(data-tip);
+    position:absolute;left:46px;top:50%;transform:translateY(-50%) scale(.96);
+    background:#0f172a;color:#fff;font-size:11.5px;padding:5px 9px;border-radius:6px;
+    white-space:nowrap;opacity:0;pointer-events:none;transition:all .14s ease;
+    box-shadow:0 4px 12px rgba(0,0,0,.2);
+  }
+  .toolrail button:hover::after{opacity:1;transform:translateY(-50%) scale(1);}
+
+  /* ============ 底部悬浮页码胶囊 ============ */
+  .dock{
+    position:fixed;left:50%;bottom:18px;transform:translateX(-50%);
+    display:flex;align-items:center;gap:2px;padding:5px;
+    background:rgba(255,255,255,.94);
+    backdrop-filter:blur(12px);
+    border:1px solid rgba(226,232,240,.95);
+    border-radius:99px;box-shadow:var(--shadow-3);
+    z-index:25;
+  }
+  .dock .grp{display:flex;align-items:center;gap:2px;}
+  .dock button{
+    width:30px;height:30px;border:none;border-radius:50%;background:transparent;
+    display:grid;place-items:center;cursor:pointer;color:#475569;transition:all .15s;
+  }
+  .dock button:hover{background:#f1f5f9;color:var(--ink);}
+  .dock .pageind{
+    display:flex;align-items:center;gap:5px;padding:0 4px;
+    font-size:12.5px;color:var(--ink-2);font-variant-numeric:tabular-nums;
+  }
+  .dock .pageind b{color:var(--ink);font-weight:650;}
+  .dock .pageind .total{color:var(--ink-3);}
+  .dock .zoomval{
+    min-width:44px;text-align:center;font-size:12.5px;color:var(--ink-2);
+    font-variant-numeric:tabular-nums;cursor:pointer;border-radius:6px;padding:4px 2px;
+  }
+  .dock .zoomval:hover{background:#f1f5f9;color:var(--ink);}
+  .dock .vsep{width:1px;height:18px;background:var(--line);margin:0 5px;}
+
+  /* ============ 弹框 ============ */
+  .mask{
+    position:fixed;inset:0;z-index:100;
+    background:rgba(15,23,42,.34);
+    backdrop-filter:blur(2px);
+    display:flex;align-items:center;justify-content:center;
+    opacity:0;pointer-events:none;transition:opacity .2s ease;
+  }
+  .mask.open{opacity:1;pointer-events:auto;}
+  .dialog{
+    width:520px;max-height:86vh;overflow:hidden;
+    background:#fff;border-radius:14px;
+    box-shadow:var(--shadow-3);
+    display:flex;flex-direction:column;
+    transform:translateY(10px) scale(.985);
+    transition:transform .24s cubic-bezier(.2,.8,.3,1);
+  }
+  .mask.open .dialog{transform:none;}
+
+  .dlg-head{padding:20px 22px 14px;display:flex;align-items:flex-start;gap:12px;}
+  .dlg-head .t{flex:1;}
+  .dlg-head h3{font-size:15.5px;font-weight:650;letter-spacing:.2px;}
+  .dlg-head p{font-size:12px;color:var(--ink-3);margin-top:4px;}
+  .dlg-close{
+    width:28px;height:28px;border-radius:8px;border:none;background:#f4f6fa;
+    display:grid;place-items:center;cursor:pointer;color:#7a8798;flex:0 0 auto;
+  }
+  .dlg-close:hover{background:#e9edf4;color:var(--ink);}
+
+  .dlg-body{padding:4px 22px 8px;overflow-y:auto;flex:1 1 auto;}
+  .field{padding:14px 0;border-top:1px solid var(--line-2);}
+  .field:first-child{border-top:none;padding-top:6px;}
+  .field-h{display:flex;align-items:center;gap:8px;margin-bottom:10px;}
+  .field-h .lb{font-size:12.5px;font-weight:600;color:#334155;}
+  .field-h .hint{font-size:11px;color:var(--ink-3);}
+  .tag-reco{
+    font-size:10px;font-weight:600;color:#b45309;background:#fef3c7;
+    padding:2px 6px;border-radius:4px;
+  }
+
+  /* 分段控件 */
+  .segmented{
+    display:inline-flex;padding:3px;background:#f1f4f9;border-radius:8px;gap:2px;
+  }
+  .segmented button{
+    height:28px;padding:0 18px;border:none;border-radius:6px;background:transparent;
+    font-size:12.5px;font-weight:500;color:#5b6b80;cursor:pointer;transition:all .16s;
+  }
+  .segmented button.on{
+    background:#fff;color:var(--brand);font-weight:650;
+    box-shadow:0 1px 2px rgba(16,24,40,.10);
+  }
+
+  /* 单选卡片 */
+  .cards{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:stretch;}
+  .card{
+    position:relative;text-align:left;cursor:pointer;
+    border:1px solid var(--line);background:#fff;border-radius:10px;
+    padding:11px 12px;display:flex;gap:9px;align-items:flex-start;
+    transition:all .16s ease;
+  }
+  .card:hover{border-color:#c9d4e3;background:#fbfcfe;}
+  .card.on{border-color:var(--brand);background:#f7faff;box-shadow:0 0 0 3px rgba(37,99,235,.10);}
+  .card .rd{
+    width:15px;height:15px;border-radius:50%;border:1.5px solid #c2cddd;flex:0 0 auto;margin-top:1px;
+    display:grid;place-items:center;background:#fff;transition:all .16s;
+  }
+  .card.on .rd{border-color:var(--brand);}
+  .card.on .rd::after{content:"";width:7px;height:7px;border-radius:50%;background:var(--brand);}
+  .card .txt{display:block;min-width:0;}
+  .card .tt{display:block;font-size:12.5px;font-weight:600;color:var(--ink);line-height:1.45;}
+  .card .dd{display:block;font-size:11px;color:var(--ink-3);margin-top:3px;line-height:1.5;}
+
+  /* 开关 */
+  .switch-row{display:flex;align-items:center;justify-content:space-between;gap:16px;}
+  .switch-row .tx .tt{font-size:12.5px;font-weight:600;color:var(--ink);}
+  .switch-row .tx .dd{font-size:11px;color:var(--ink-3);margin-top:3px;}
+  .switch{
+    width:42px;height:24px;border-radius:99px;background:#d5dce7;border:none;cursor:pointer;
+    position:relative;flex:0 0 auto;transition:background .2s;
+  }
+  .switch::after{
+    content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;
+    background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .2s cubic-bezier(.2,.8,.3,1);
+  }
+  .switch.on{background:var(--brand);}
+  .switch.on::after{transform:translateX(18px);}
+
+  .dlg-foot{
+    padding:14px 22px;border-top:1px solid var(--line-2);background:#fcfdff;
+    display:flex;align-items:center;gap:10px;
+  }
+  .dlg-foot .note{font-size:11px;color:var(--ink-3);flex:1;}
+  .dlg-foot .btn{height:34px;padding:0 16px;}
+
+  /* 设计说明气泡 */
+  .hintbar{
+    position:fixed;left:16px;bottom:18px;z-index:22;
+    display:flex;align-items:center;gap:8px;
+    background:rgba(15,23,42,.86);color:#e8eefb;
+    font-size:11.5px;padding:7px 12px;border-radius:8px;
+    box-shadow:0 8px 24px rgba(15,23,42,.28);
+    backdrop-filter:blur(6px);
+  }
+  .hintbar b{color:#fff;font-weight:600;}
+  .hintbar .kbd{
+    background:rgba(255,255,255,.14);border-radius:4px;padding:1px 5px;font-size:11px;
+  }
+  .hintbar .x{cursor:pointer;opacity:.55;margin-left:2px;}
+  .hintbar .x:hover{opacity:1;}
+
+  /* ============ 签章列表下拉面板 ============ */
+  .seal-pop{
+    position:fixed;z-index:60;width:352px;
+    background:#fff;border-radius:12px;
+    border:1px solid var(--line);
+    box-shadow:var(--shadow-3);
+    overflow:hidden;
+    opacity:0;transform:translateY(-6px) scale(.985);
+    pointer-events:none;transform-origin:top left;
+    transition:opacity .18s ease, transform .2s cubic-bezier(.2,.8,.3,1);
+  }
+  .seal-pop.open{opacity:1;transform:none;pointer-events:auto;}
+
+  .seal-pop .pop-head{
+    padding:13px 14px 10px;
+    display:flex;align-items:center;gap:8px;
+    border-bottom:1px solid var(--line-2);
+  }
+  .seal-pop .pop-head .t{flex:1;font-size:12.5px;font-weight:650;color:var(--ink);}
+  .seal-pop .pop-head .cnt{
+    font-size:10.5px;font-weight:600;color:#c92a2a;background:#fdecec;
+    padding:2px 7px;border-radius:99px;
+  }
+  .seal-pop .pop-head .cls{
+    width:22px;height:22px;border:none;border-radius:6px;background:transparent;
+    display:grid;place-items:center;cursor:pointer;color:#98a4b5;
+  }
+  .seal-pop .pop-head .cls:hover{background:#f1f5f9;color:var(--ink);}
+
+  .seal-pop .pop-list{max-height:342px;overflow-y:auto;padding:5px;}
+  .seal-item{
+    display:flex;align-items:flex-start;gap:10px;width:100%;
+    padding:9px 9px;border:none;border-radius:9px;background:transparent;
+    cursor:pointer;text-align:left;transition:background .14s ease;
+    font-family:inherit;
+  }
+  .seal-item:hover{background:#f5f8fd;}
+  .seal-item.active{background:#eff4ff;}
+
+  .seal-item .thumb{
+    width:44px;height:44px;flex:0 0 auto;border-radius:50%;
+    border:2px solid rgba(200,30,30,.55);
+    display:grid;place-items:center;background:#fffaf9;
+    position:relative;overflow:hidden;
+  }
+  .seal-item .thumb span{
+    font-size:15px;color:rgba(200,30,30,.85);line-height:1;
+  }
+  .seal-item .meta{flex:1;min-width:0;padding-top:1px;}
+  .seal-item .l1{
+    display:flex;align-items:center;gap:6px;
+    font-size:12px;font-weight:600;color:var(--ink);line-height:1.4;
+  }
+  .seal-item .l1 .nm{
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px;
+  }
+  .seal-item .pg{
+    flex:0 0 auto;font-size:10px;font-weight:700;color:var(--brand);
+    background:#e8f0ff;padding:1px 5px;border-radius:4px;
+    font-variant-numeric:tabular-nums;
+  }
+  .seal-item .l2{
+    display:flex;align-items:center;gap:5px;margin-top:3px;
+    font-size:10.5px;color:var(--ink-3);line-height:1.4;
+  }
+  .seal-item .l2 .dot{width:3px;height:3px;border-radius:50%;background:#c9d4e3;flex:0 0 auto;}
+  .seal-item .go{
+    opacity:0;margin-left:2px;color:var(--brand);font-size:10.5px;
+    display:inline-flex;align-items:center;gap:2px;font-weight:600;flex:0 0 auto;
+  }
+  .seal-item:hover .go{opacity:1;}
+
+  .seal-pop .pop-foot{
+    padding:9px 14px;border-top:1px solid var(--line-2);background:#fbfcfe;
+    font-size:10.5px;color:var(--ink-3);
+    display:flex;align-items:center;gap:5px;
+  }
+</style>
+</head>
+<body>
+
+<div class="app">
+
+  <!-- ================= 顶栏 ================= -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/><path d="M9 12l2 2 4-4"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <b>点聚签章引擎</b>
+        <span>Rust · WASM</span>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="doc-chip">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#7a8798" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>
+      </svg>
+      <span class="fname" title="购销合同-2026.pdf">购销合同-2026.pdf</span>
+      <button class="seal-badge" id="btnSealList" title="查看已签章列表并跳转">
+        <span class="d"></span>3 枚签章
+        <svg class="caret" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+      </button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <div class="actions">
+      <button class="btn ghost" onclick="toast('打开文件')">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+        </svg>
+        打开
+      </button>
+
+      <button class="icon-btn accent" id="btnSettings" title="签署参数设置">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+
+      <div class="divider"></div>
+
+      <button class="btn" onclick="toast('已保存并导出')">保存</button>
+      <button class="btn" onclick="toast('正在嵌入数字签名…')">嵌入签名</button>
+      <button class="btn primary" onclick="toast('请在文档上点击落章位置')">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>
+        </svg>
+        签章
+      </button>
+    </div>
+  </header>
+
+  <!-- ================= 全屏阅读区 ================= -->
+  <main class="viewer" id="viewer">
+    <div class="page-stack" id="pageStack"></div>
+  </main>
+
+  <!-- ================= 左侧悬浮工具轨 ================= -->
+  <div class="toolrail">
+    <button data-tip="打开文件" onclick="toast('打开文件')">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+      </svg>
+    </button>
+    <div class="sep"></div>
+    <button data-tip="上一页" onclick="step(-1)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 15l-6-6-6 6"/>
+      </svg>
+    </button>
+    <button data-tip="下一页" onclick="step(1)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6 9l6 6 6-6"/>
+      </svg>
+    </button>
+    <div class="sep"></div>
+    <button class="rail-seal" data-tip="已签章 3 枚" onclick="openSealPop(this)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="8.5"/><path d="M12 7.5l1.3 2.7 3 .4-2.2 2.1.5 3-2.6-1.4-2.6 1.4.5-3-2.2-2.1 3-.4z"/>
+      </svg>
+      <span class="rail-dot">3</span>
+    </button>
+    <div class="sep"></div>
+    <button data-tip="文本查询" onclick="toast('打开查找面板')">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+      </svg>
+    </button>
+    <button data-tip="全屏" onclick="toggleFull()">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- ================= 底部页码胶囊 ================= -->
+  <div class="dock">
+    <div class="grp">
+      <button onclick="step(-1)" title="上一页">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
+      <div class="pageind"><b id="curPage">1</b><span class="total">/ 68</span></div>
+      <button onclick="step(1)" title="下一页">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>
+      </button>
+    </div>
+
+    <div class="vsep"></div>
+
+    <div class="grp">
+      <button onclick="zoom(-1)" title="缩小">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>
+      </button>
+      <div class="zoomval" id="zoomVal" onclick="fitPage()" title="点击恢复整页适应">100%</div>
+      <button onclick="zoom(1)" title="放大">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button onclick="fitWidth()" title="适应宽度">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12h18M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- ================= 签章列表下拉面板 ================= -->
+  <div class="seal-pop" id="sealPop">
+    <div class="pop-head">
+      <span class="t">已签章</span>
+      <span class="cnt">3 枚</span>
+      <button class="cls" onclick="closeSealPop()" aria-label="关闭">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="pop-list" id="sealList"></div>
+    <div class="pop-foot">
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+      点击任一签章可跳转至所在页面
+    </div>
+  </div>
+
+  <!-- ================= 签署参数弹框 ================= -->
+  <div class="mask" id="mask">
+    <div class="dialog" role="dialog" aria-modal="true" aria-label="签署参数配置">
+      <div class="dlg-head">
+        <div class="t">
+          <h3>签署参数配置</h3>
+          <p>配置将应用于本次签署与导出文件</p>
+        </div>
+        <button class="dlg-close" onclick="closeSettings()" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="dlg-body">
+
+        <!-- 输出版式 -->
+        <div class="field">
+          <div class="field-h"><span class="lb">输出版式</span></div>
+          <div class="segmented" data-group="format">
+            <button class="on" data-val="pdf">PDF</button>
+            <button data-val="ofd">OFD</button>
+          </div>
+        </div>
+
+        <!-- 证书算法 -->
+        <div class="field">
+          <div class="field-h"><span class="lb">证书算法</span><span class="tag-reco">推荐</span></div>
+          <div class="cards" data-group="algo">
+            <button class="card on" data-val="sm2">
+              <span class="rd"></span>
+              <span class="txt">
+                <span class="tt">SM2（国密）</span>
+                <span class="dd">符合 GM/T 0003 国密规范</span>
+              </span>
+            </button>
+            <button class="card" data-val="rsa">
+              <span class="rd"></span>
+              <span class="txt">
+                <span class="tt">RSA（国际）</span>
+                <span class="dd">通用国际算法，适合境外互认</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 签署方式 -->
+        <div class="field">
+          <div class="field-h"><span class="lb">签署方式</span></div>
+          <div class="cards" data-group="mode">
+            <button class="card on" data-val="cloud">
+              <span class="rd"></span>
+              <span class="txt">
+                <span class="tt">云签</span>
+                <span class="dd">证书托管在云端，免插硬件</span>
+              </span>
+            </button>
+            <button class="card" data-val="ukey">
+              <span class="rd"></span>
+              <span class="txt">
+                <span class="tt">UKey</span>
+                <span class="dd">本地硬件证书，密钥不出设备</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 国密章 -->
+        <div class="field">
+          <div class="switch-row">
+            <div class="tx">
+              <div class="tt">国密章</div>
+              <div class="dd">印章图像与签名结构按国密规范生成</div>
+            </div>
+            <button class="switch" id="swSm2" onclick="toggleSwitch(this)"></button>
+          </div>
+        </div>
+
+      </div>
+
+      <div class="dlg-foot">
+        <span class="note">应用后将重新签署现有签章</span>
+        <button class="btn" onclick="closeSettings()">取消</button>
+        <button class="btn primary" onclick="applySettings()">应用配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设计说明 -->
+  <div class="hintbar" id="hintbar">
+    <span><b>设计稿 v2</b>　点「3 枚签章」看签章列表 → 点条目跳转对应页　齿轮 = 签署参数</span>
+    <span class="x" onclick="document.getElementById('hintbar').remove()">✕</span>
+  </div>
+
+<script>
+  const mask = document.getElementById('mask');
+  const viewer = document.getElementById('viewer');
+
+  /* ========================================================
+     签章数据（设计稿演示数据，真实实现由 WASM 返回签章位置）
+     side: 印章落在签署页的哪一侧（buyer=需方 / seller=供方 / both=骑缝）
+     ======================================================== */
+  const SEALS = [
+    {
+      id: 'S1', page: 1, side: 'seller',
+      org: '阳光电源股份有限公司', type: '合同专用章',
+      method: '云签', algo: 'SM2', time: '2026-12-11 09:12:38',
+      serial: 'SEAL-20261211-0001'
+    },
+    {
+      id: 'S2', page: 18, side: 'seller',
+      org: '安徽万宏智能装备制造有限公司', type: '合同专用章',
+      method: '云签', algo: 'SM2', time: '2026-12-11 09:46:02',
+      serial: 'SEAL-20261211-0002'
+    },
+    {
+      id: 'S3', page: 47, side: 'buyer',
+      org: '阳光电源股份有限公司', type: '法定代表人章',
+      method: 'UKey', algo: 'SM2', time: '2026-12-11 10:03:11',
+      serial: 'SEAL-20261211-0003'
+    }
+  ];
+
+  const TOTAL_PAGES = 68;
+
+  /* ======================== 页面生成 ======================== */
+  const sealSVG = `
+    <svg viewBox="0 0 124 124" fill="none">
+      <circle cx="62" cy="62" r="58" stroke="rgba(200,30,30,.85)" stroke-width="3.2"/>
+      <circle cx="62" cy="62" r="50" stroke="rgba(200,30,30,.5)" stroke-width="0.9"/>
+      <text x="62" y="57" text-anchor="middle" font-size="19" fill="rgba(200,30,30,.9)">★</text>
+      <text x="62" y="84" text-anchor="middle" font-size="8.5" font-weight="700"
+            fill="rgba(200,30,30,.9)" font-family="Songti SC, SimSun, serif" letter-spacing="1.3">合同专用章</text>
+      <text x="62" y="99" text-anchor="middle" font-size="6.5"
+            fill="rgba(200,30,30,.75)" font-family="Songti SC, SimSun, serif" letter-spacing=".6">电子签章</text>
+    </svg>`;
+
+  function headHTML(title) {
+    return `
+      <div class="doc-brand">
+        <div class="mk">阳</div>
+        <div>
+          <div class="co">阳光电源股份有限公司　电子采购平台</div>
+          <div class="en">SUNGROW POWER SUPPLY CO., LTD.</div>
+        </div>
+      </div>
+      <div class="doc-title-rule"></div>
+      <div class="doc-title">${title}</div>`;
+  }
+
+  function sealHTML(s) {
+    return `<div class="seal-spot on-${s.side}" data-seal="${s.id}"
+                 onclick="focusSeal('${s.id}')" title="查看签章详情">${sealSVG}</div>`;
+  }
+
+  function page1() {
+    return `
+      ${headHTML('采 购 订 单')}
+      <div class="meta-line">
+        <span>采购订单编号（ERP）：<b>1Z02605300041</b></span>
+        <span>电商交易专区编号：<b>2025051300002022</b></span>
+      </div>
+      <table class="doc-table">
+        <tr><td class="k">供应商名称</td><td class="v">安徽万宏智能装备制造有限公司</td></tr>
+        <tr><td class="k">采购部门</td><td class="v">阳光新能源采购部</td></tr>
+        <tr><td class="k">需求方</td><td class="v">阳光电源股份有限公司</td></tr>
+        <tr><td class="k">收货人</td><td class="v">姚正　13876379969</td></tr>
+        <tr><td class="k">交货地址</td><td class="v">安徽省合肥市高新区习友路 1699 号 阳光产业园 3 号库</td></tr>
+        <tr><td class="k">联系人</td><td class="v">韩承浩　13887648080</td></tr>
+        <tr><td class="k">交货日期</td><td class="v">2026-12-20　前分批交付</td></tr>
+        <tr><td class="k">结算方式</td><td class="v">电汇／月结 60 天</td></tr>
+        <tr><td class="k">订单总金额（元）</td><td class="v amount">¥ 1,945.36</td></tr>
+        <tr><td class="k">备注</td><td class="v">请严格按本订单约定的规格、数量与交期履约；到货需随附出厂检验报告与合格证，验收不合格的按合同条款处理。</td></tr>
+      </table>
+      <div class="doc-note" style="max-width:100%">
+        说明：本订单经双方电子签章后生效，与纸质合同具有同等法律效力。签章文件可通过平台「验签」功能校验完整性与签署人身份。
+      </div>
+      <div class="sign-area" style="min-height:128px;margin-top:10px">
+        <div class="party">签署日期：2026-12-11<br>签署地点：安徽省合肥市</div>
+        <div class="party" style="text-align:right">本页签章：合同专用章（云签）</div>
+        ${sealHTML(SEALS.find(s => s.page === 1))}
+      </div>`;
+  }
+
+  const CLAUSES = [
+    ['第一条　标的与规格', '供方应按照本订单附件《物料清单》所列的型号、规格、技术参数及数量供货。未经需方书面确认，供方不得擅自变更物料品牌、产地或替代型号；如需替代，应提前七个工作日提交书面申请，并附第三方检测报告。'],
+    ['第二条　交付与验收', '供方应按约定的批次与时间将货物送达指定交货地址，运输费用及途中风险由供方承担。需方在收货后五个工作日内完成数量清点与外观检验，检验结果以双方签署的《到货验收单》为准。'],
+    ['第三条　质量保证', '供方保证所供货物为全新正品，质保期为验收合格之日起十二个月。质保期内因产品自身质量问题导致的故障，供方应在接到通知后四十八小时内响应并免费维修或更换。'],
+    ['第四条　价款与支付', '本订单总金额为人民币壹仟玖佰肆拾伍元叁角陆分（¥1,945.36），含增值税专用发票。需方在验收合格并收到合规发票后六十日内以电汇方式支付。'],
+    ['第五条　违约责任', '供方逾期交货的，每逾期一日按订单总额的千分之三向需方支付违约金；逾期超过十五日的，需方有权解除订单并要求供方赔偿由此造成的直接损失。'],
+    ['第六条　争议解决', '因本订单引起的争议，双方应友好协商解决；协商不成的，提交需方所在地有管辖权的人民法院诉讼解决。']
+  ];
+
+  function page2() {
+    const body = CLAUSES.map(([h, p]) => `<h4>${h}</h4><p>${p}</p>`).join('');
+    return `
+      ${headHTML('协 议 条 款')}
+      <div class="doc-body-text" style="margin-top:8px">
+        ${body}
+        <div class="doc-signrow">
+          <div>需方（盖章）：阳光电源股份有限公司<br>授权代表：______________</div>
+          <div>供方（盖章）：安徽万宏智能装备制造有限公司<br>授权代表：______________</div>
+        </div>
+      </div>`;
+  }
+
+  function pageGeneric(n) {
+    const items = [
+      ['标的物交付', '供方应在约定交期内完成生产与检验，未经需方书面同意不得提前或延期交付。'],
+      ['包装与标识', '包装应符合长途运输要求，外箱须标明物料编码、批次号及防潮标识。'],
+      ['知识产权', '供方保证所供货物不侵犯任何第三方知识产权，如产生争议由供方承担全部责任。'],
+      ['保密义务', '双方对在履行本订单过程中获知的对方商业信息负有保密义务，保密期限不因订单终止而失效。'],
+      ['不可抗力', '因不可抗力导致不能履行的一方应及时通知对方，并在合理期限内提供有效证明。'],
+      ['合同变更', '本订单的任何变更、补充均须经双方书面确认，未经确认的口头约定不产生效力。']
+    ];
+    const rows = items.map(([t, d]) => `
+      <h4>第${'一二三四五六'[items.findIndex(x => x[0] === t) % 6]}项　${t}</h4>
+      <p>${d}本条适用于本订单全部物料及其后续补充订货。双方应按本条约定履行各自义务，任一方未按约定履行的，应承担相应违约责任。</p>`).join('');
+    return `
+      ${headHTML('采 购 订 单')}
+      <div class="doc-body-text" style="margin-top:8px">
+        ${rows}
+        <p style="color:#8b98ac;font-size:10px;text-indent:0;margin-top:18px">
+          —— 本页为第 ${n} 页／共 ${TOTAL_PAGES} 页，条款内容与主合同具有同等效力 ——
+        </p>
+      </div>`;
+  }
+
+  function pageSign(n) {
+    const s = SEALS.find(x => x.page === n);
+    return `
+      ${headHTML('签 署 页')}
+      <div class="doc-body-text" style="margin-top:8px">
+        <p style="text-indent:0;line-height:2.2">
+          本页为《购销合同-2026》第 ${n} 页签署页。签署各方确认已完整阅读并理解本合同全部条款，
+          同意以电子签名方式签署本合同，并认可其与手写签名、盖章具有同等法律效力。
+        </p>
+        <div class="verify-block">
+          <div class="row"><span>签署主体</span><b>${s.org}</b></div>
+          <div class="row"><span>印章类型</span><b>${s.type}</b></div>
+          <div class="row"><span>签署方式</span><b>${s.method} · ${s.algo}</b></div>
+          <div class="row"><span>签署时间</span><b>${s.time}</b></div>
+          <div class="row"><span>签章序列号</span><b>${s.serial}</b></div>
+        </div>
+        <div class="sign-area">
+          <div class="party">需方（盖章）：阳光电源股份有限公司<br>授权代表：______________</div>
+          <div class="party">供方（盖章）：安徽万宏智能装备制造有限公司<br>授权代表：______________</div>
+          ${sealHTML(s)}
+        </div>
+      </div>`;
+  }
+
+  const stack = document.getElementById('pageStack');
+  let html = '';
+  for (let n = 1; n <= TOTAL_PAGES; n++) {
+    const seal = SEALS.find(s => s.page === n);
+    let body;
+    if (n === 1) body = page1();
+    else if (n === 2) body = page2();
+    else if (seal) body = pageSign(n);
+    else body = pageGeneric(n);
+
+    html += `
+      <section class="page" data-pg="${n}">
+        ${seal ? `
+          <button class="page-flag" onclick="openSealPopFor(${seal.page})" title="本页有签章，点击查看">
+            <span class="d"></span>已签章
+          </button>` : ''}
+        ${body}
+        <div class="page-foot">${n} / ${TOTAL_PAGES}</div>
+      </section>`;
+  }
+  stack.innerHTML = html;
+
+  /* ======================== 签章列表 ======================== */
+  const sealPop = document.getElementById('sealPop');
+  const sealList = document.getElementById('sealList');
+  const badge = document.getElementById('btnSealList');
+
+  sealList.innerHTML = SEALS.map(s => `
+    <button class="seal-item" data-seal="${s.id}" onclick="gotoSeal('${s.id}')">
+      <span class="thumb"><span>★</span></span>
+      <span class="meta">
+        <span class="l1">
+          <span class="nm" title="${s.org}">${s.org}</span>
+          <span class="pg">P${s.page}</span>
+        </span>
+        <span class="l2">
+          ${s.type}<span class="dot"></span>${s.method} · ${s.algo}<span class="dot"></span>${s.time.slice(5, 16)}
+        </span>
+      </span>
+      <span class="go">跳转
+        <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+      </span>
+    </button>`).join('');
+
+  let popAnchor = null;
+
+  function openSealPop(anchor) {
+    popAnchor = anchor || badge;
+    sealPop.classList.add('open');
+    badge.classList.add('open');
+
+    const r = popAnchor.getBoundingClientRect();
+    const w = 352;
+    const h = sealPop.offsetHeight || 300;
+
+    let left = r.left;
+    // 从左侧工具轨展开时，面板贴到右侧
+    if (popAnchor.classList.contains('rail-seal')) left = r.right + 10;
+    left = Math.max(12, Math.min(left, window.innerWidth - w - 16));
+
+    let top = r.bottom + 8;
+    if (top + h > window.innerHeight - 12) top = Math.max(12, window.innerHeight - h - 12);
+
+    sealPop.style.left = left + 'px';
+    sealPop.style.top = top + 'px';
+
+    markActiveSeal();
+  }
+
+  function closeSealPop() {
+    sealPop.classList.remove('open');
+    badge.classList.remove('open');
+  }
+
+  badge.addEventListener('click', e => {
+    e.stopPropagation();
+    sealPop.classList.contains('open') ? closeSealPop() : openSealPop(badge);
+  });
+
+  document.addEventListener('click', e => {
+    if (!sealPop.classList.contains('open')) return;
+    if (sealPop.contains(e.target) || e.target.closest('#btnSealList') || e.target.closest('.rail-seal')) return;
+    closeSealPop();
+  });
+
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSealPop(); });
+
+  // 从页内「已签章」角标打开
+  function openSealPopFor(page) {
+    const spot = document.querySelector(`.page[data-pg="${page}"] .seal-spot`);
+    openSealPop(spot || badge);
+  }
+
+  /* ======================== 跳转与高亮 ======================== */
+  // ⚠️ 页面用 CSS zoom 缩放，offsetTop 是布局坐标、scrollTop 是视觉坐标，二者不一致
+  // → 统一用 getBoundingClientRect 换算实际滚动位置
+  function pageOffset(pg) {
+    return pg.getBoundingClientRect().top - viewer.getBoundingClientRect().top + viewer.scrollTop;
+  }
+
+  function gotoPage(n, smooth = true) {
+    const pg = document.querySelector(`.page[data-pg="${n}"]`);
+    if (!pg) return false;
+    // viewer 上有 CSS scroll-behavior:smooth，会覆盖 behavior:'auto'，需临时关闭
+    viewer.style.scrollBehavior = smooth ? 'smooth' : 'auto';
+    viewer.scrollTo({ top: pageOffset(pg) - 24, behavior: smooth ? 'smooth' : 'auto' });
+    if (!smooth) viewer.scrollTop = pageOffset(pg) - 24;
+    return true;
+  }
+
+  function gotoSeal(id) {
+    const s = SEALS.find(x => x.id === id);
+    if (!s) return;
+    closeSealPop();
+    if (!gotoPage(s.page)) return;
+
+    setTimeout(() => {
+      const pg = document.querySelector(`.page[data-pg="${s.page}"]`);
+      const spot = pg && pg.querySelector('.seal-spot');
+      if (!spot) return;
+      spot.classList.add('flash');
+      setTimeout(() => spot.classList.remove('flash'), 3600);
+    }, 420);
+
+    toast(`已定位到第 ${s.page} 页 · ${s.type}`);
+  }
+
+  function focusSeal(id) {
+    const s = SEALS.find(x => x.id === id);
+    if (!s) return;
+    toast(`${s.org} · ${s.type} · ${s.time}`);
+  }
+
+  function markActiveSeal() {
+    const cur = currentIndex() + 1;
+    sealList.querySelectorAll('.seal-item').forEach(el => {
+      const s = SEALS.find(x => x.id === el.dataset.seal);
+      el.classList.toggle('active', !!s && s.page === cur);
+    });
+  }
+
+  /* ======================== 设置弹框 ======================== */
+  function openSettings() { mask.classList.add('open'); }
+  function closeSettings() { mask.classList.remove('open'); }
+  document.getElementById('btnSettings').addEventListener('click', openSettings);
+  mask.addEventListener('click', e => { if (e.target === mask) closeSettings(); });
+
+  // 分段控件
+  document.querySelectorAll('.segmented').forEach(seg => {
+    seg.addEventListener('click', e => {
+      const b = e.target.closest('button'); if (!b) return;
+      seg.querySelectorAll('button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on');
+    });
+  });
+
+  // 单选卡片
+  document.querySelectorAll('.cards').forEach(box => {
+    box.addEventListener('click', e => {
+      const c = e.target.closest('.card'); if (!c) return;
+      box.querySelectorAll('.card').forEach(x => x.classList.remove('on'));
+      c.classList.add('on');
+    });
+  });
+
+  function toggleSwitch(el) { el.classList.toggle('on'); }
+
+  function applySettings() {
+    closeSettings();
+    toast('配置已应用：SM2 / 云签 / PDF');
+  }
+
+  /* ======================== 阅读交互 ======================== */
+  let zoomPct = 100;
+  let zoomMode = 'page';
+  const pages = [...document.querySelectorAll('.page')];
+
+  function applyZoom(p) {
+    zoomPct = Math.min(240, Math.max(40, p));
+    document.getElementById('zoomVal').textContent = zoomPct + '%';
+    pages.forEach(pg => { pg.style.setProperty('--zoom', zoomPct / 100); });
+  }
+
+  function computeFitWidth() {
+    return Math.round((viewer.clientWidth - 150) / 800 * 100);
+  }
+  function computeFitPage() {
+    const availH = viewer.clientHeight - 130;
+    const pageH = pages[0] ? pages[0].offsetHeight / (zoomPct / 100) : 1130;
+    const byH = Math.floor(availH / pageH * 100);
+    return Math.min(byH, computeFitWidth());
+  }
+
+  function setZoom(p) { zoomMode = 'manual'; applyZoom(p); }
+  function zoom(d) { setZoom(zoomPct + d * 10); }
+  function fitWidth() { zoomMode = 'width'; applyZoom(computeFitWidth()); }
+  function fitPage() { zoomMode = 'page'; applyZoom(computeFitPage()); }
+
+  function autoFit() {
+    if (zoomMode === 'page') applyZoom(computeFitPage());
+    else if (zoomMode === 'width') applyZoom(computeFitWidth());
+  }
+  autoFit();
+  window.addEventListener('resize', () => {
+    autoFit();
+    if (sealPop.classList.contains('open')) closeSealPop();
+  });
+
+  function step(dir) {
+    const idx = currentIndex() + dir;
+    if (idx < 0 || idx >= pages.length) return;
+    gotoPage(idx + 1);
+  }
+
+  function currentIndex() {
+    const mid = viewer.scrollTop + viewer.clientHeight / 2;
+    let best = 0, bestDist = Infinity;
+    pages.forEach((pg, k) => {
+      const top = pageOffset(pg);
+      const h = pg.getBoundingClientRect().height;
+      // 取中心点落入视口中线的那一页
+      const d = Math.abs(top + h / 2 - mid);
+      if (d < bestDist) { bestDist = d; best = k; }
+    });
+    return best;
+  }
+
+  let tick = 0;
+  viewer.addEventListener('scroll', () => {
+    if (tick) return;
+    tick = requestAnimationFrame(() => {
+      tick = 0;
+      const n = currentIndex() + 1;
+      document.getElementById('curPage').textContent = n;
+      if (sealPop.classList.contains('open')) markActiveSeal();
+    });
+  }, { passive: true });
+
+  /* ======================== Toast ======================== */
+  const tip = document.createElement('div');
+  tip.style.cssText = 'position:fixed;top:70px;left:50%;transform:translateX(-50%) translateY(-8px);background:rgba(15,23,42,.9);color:#fff;font-size:12.5px;padding:9px 18px;border-radius:8px;z-index:999;opacity:0;transition:all .22s ease;pointer-events:none;box-shadow:0 8px 24px rgba(15,23,42,.25)';
+  document.body.appendChild(tip);
+  let tipTimer;
+  function toast(msg) {
+    tip.textContent = msg;
+    tip.style.opacity = '1';
+    tip.style.transform = 'translateX(-50%) translateY(0)';
+    clearTimeout(tipTimer);
+    tipTimer = setTimeout(() => {
+      tip.style.opacity = '0';
+      tip.style.transform = 'translateX(-50%) translateY(-8px)';
+    }, 2200);
+  }
+
+  function toggleFull() {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+    else document.exitFullscreen?.();
+  }
+
+  // 便于评审直接打开对应状态
+  if (location.hash === '#settings') setTimeout(openSettings, 120);
+  if (location.hash === '#seals') setTimeout(() => openSealPop(badge), 200);
+</script>
+</body>
+</html>

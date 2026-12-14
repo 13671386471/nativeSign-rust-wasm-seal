@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>点聚版式文档签章引擎 — Rust WASM 重构版</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f0f2f5; }
+        .container { max-width: 1200px; margin: 20px auto; padding: 20px; }
+        .header { background: linear-gradient(135deg, #1890ff, #096dd9); color: white; padding: 20px; border-radius: 8px; margin-bottom: 20px; }
+        .header h1 { font-size: 24px; margin-bottom: 8px; }
+        .header p { opacity: 0.85; font-size: 14px; }
+        .toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+        .toolbar button { padding: 8px 16px; border: 1px solid #d9d9d9; border-radius: 4px; background: white; cursor: pointer; font-size: 13px; }
+        .toolbar button:hover { border-color: #1890ff; color: #1890ff; }
+        .toolbar button:disabled { opacity: 0.5; cursor: not-allowed; }
+        .doc-container { background: white; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); overflow: hidden; }
+        .doc-header { display: flex; justify-content: space-between; align-items: center; padding: 12px 20px; background: #fafafa; border-bottom: 1px solid #f0f0f0; }
+        .doc-title { font-size: 14px; font-weight: 500; color: #262626; }
+        .doc-body { position: relative; min-height: 600px; max-height: 800px; background: #ffffff; overflow: auto; cursor: grab; }
+        .doc-body.dragging { cursor: grabbing; user-select: none; }
+        #spinner { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; color: #999; z-index: 10; }
+        #spinner .loading-icon { font-size: 48px; margin-bottom: 12px; animation: spin 1s linear infinite; }
+        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        #screen { position: relative; width: 100%; overflow: visible; background: #ccc; }
+        #status { margin-top: 8px; font-size: 13px; color: #999; }
+        .info-panel { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 16px; }
+        .info-card { background: white; padding: 16px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+        .info-card .label { font-size: 12px; color: #999; margin-bottom: 4px; }
+        .info-card .value { font-size: 18px; font-weight: 600; color: #262626; }
+        .sign-config { background: white; padding: 20px; border-radius: 8px; margin-bottom: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+        .sign-config h3 { font-size: 16px; margin-bottom: 12px; color: #262626; }
+        .config-row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
+        .config-row label { font-size: 13px; color: #595959; margin-right: 4px; }
+        .config-row select { padding: 4px 8px; border: 1px solid #d9d9d9; border-radius: 4px; }
+        .page-nav { display: flex; align-items: center; gap: 8px; }
+        .page-nav input { width: 50px; padding: 4px 8px; border: 1px solid #d9d9d9; border-radius: 4px; text-align: center; }
+        /* ---- 文本搜索 ---- */
+        .query-btn { padding: 4px 12px; border: 1px solid #d9d9d9; background: #fff; border-radius: 4px; cursor: pointer; font-size: 13px; color: #595959; }
+        .query-btn:hover { border-color: #1677ff; color: #1677ff; }
+        /* ---- 模态弹框 ---- */
+        .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.45); z-index: 100000; justify-content: center; align-items: center; }
+        .modal-overlay.active { display: flex; }
+        .modal-box { background: white; border-radius: 8px; box-shadow: 0 6px 30px rgba(0,0,0,0.15); min-width: 380px; max-width: 520px; max-height: 80vh; overflow-y: auto; }
+        .modal-header { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid #f0f0f0; }
+        .modal-header h3 { font-size: 16px; color: #262626; margin: 0; }
+        .modal-close { width: 28px; height: 28px; border: none; background: #f5f5f5; border-radius: 50%; cursor: pointer; font-size: 16px; color: #999; display: flex; align-items: center; justify-content: center; }
+        .modal-close:hover { background: #e8e8e8; color: #595959; }
+        .modal-body { padding: 20px; }
+        .modal-footer { padding: 12px 20px; border-top: 1px solid #f0f0f0; text-align: right; }
+        .modal-footer button { padding: 6px 20px; border: 1px solid #d9d9d9; border-radius: 4px; background: white; cursor: pointer; font-size: 13px; }
+        .modal-footer button:hover { border-color: #1890ff; color: #1890ff; }
+        /* ---- 印章选择弹框 ---- */
+        .seal-form-group { margin-bottom: 16px; }
+        .seal-form-group > label { display: block; font-size: 13px; color: #595959; margin-bottom: 6px; font-weight: 500; }
+        .seal-form-group input[type="text"] { width: 100%; padding: 8px 12px; border: 1px solid #d9d9d9; border-radius: 4px; font-size: 14px; box-sizing: border-box; }
+        .seal-form-group input[type="text"]:focus { border-color: #1890ff; outline: none; box-shadow: 0 0 0 2px rgba(24,144,255,0.1); }
+        .seal-form-group input[type="file"] { font-size: 13px; }
+        .seal-preview { width: 120px; height: 120px; border: 2px dashed #d9d9d9; border-radius: 8px; display: flex; align-items: center; justify-content: center; margin-top: 8px; overflow: hidden; background: #fafafa; }
+        .seal-preview img { max-width: 100%; max-height: 100%; object-fit: contain; }
+        .seal-preview .placeholder { color: #bbb; font-size: 12px; text-align: center; line-height: 1.6; }
+        .btn-primary { background: #1890ff !important; color: white !important; border-color: #1890ff !important; }
+        .btn-primary:hover { background: #40a9ff !important; border-color: #40a9ff !important; }
+        /* ---- Toast ---- */
+        #toast { position: fixed; top: 24px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.78); color: #fff; padding: 10px 28px; border-radius: 6px; font-size: 14px; z-index: 200000; display: none; opacity: 0; transition: opacity 0.3s; pointer-events: none; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <!-- 头部 -->
+        <div class="header">
+            <h1>点聚版式文档签章引擎</h1>
+            <p>Rust WASM 重构版 · 基于 PDFium 真实渲染 · 支持 PDF/OFD 电子签章</p>
+        </div>
+
+        <!-- 签署配置 -->
+        <div class="sign-config" id="signConfig" style="display:none">
+            <h3>签署参数配置</h3>
+            <div class="config-row">
+                <div>
+                    <label>输出版式:</label>
+                    <select id="fileFormat" onchange="applyConfig()">
+                        <option value="pdf">PDF</option>
+                        <option value="ofd">OFD</option>
+                    </select>
+                </div>
+                <div>
+                    <label>证书算法:</label>
+                    <select id="algorithm" onchange="applyConfig()">
+                        <option value="sm2">SM2 (国密)</option>
+                        <option value="rsa">RSA (国际)</option>
+                    </select>
+                </div>
+                <div>
+                    <label>签署方式:</label>
+                    <select id="signMode" onchange="applyConfig()">
+                        <option value="cloud">云签</option>
+                        <option value="ukey">UKey</option>
+                    </select>
+                </div>
+                <div>
+                    <label>国密章:</label>
+                    <input type="checkbox" id="isSm2Seal" onchange="applyConfig()">
+                </div>
+                <button onclick="applyConfig()">应用配置</button>
+            </div>
+        </div>
+
+        <!-- 工具栏 -->
+        <div class="toolbar">
+            <button onclick="openFile()" title="打开文件">打开</button>
+            <button onclick="prevPage()" title="上一页">上一页</button>
+            <button onclick="nextPage()" title="下一页">下一页</button>
+            <button onclick="zoomIn()" title="放大">放大 +</button>
+            <button onclick="zoomOut()" title="缩小">缩小 -</button>
+            <button onclick="fitWidth()" title="满宽">满宽</button>
+            <button onclick="saveFile()" title="保存并下载">保存</button>
+            <button onclick="signSeal()" title="盖章">签章</button>
+            <button onclick="embedSignatures()" title="嵌入数字签名">嵌入签名</button>
+        </div>
+
+        <!-- 信息面板 -->
+        <div class="info-panel">
+            <div class="info-card">
+                <div class="label">文件状态</div>
+                <div class="value" id="infoStatus">初始化…</div>
+            </div>
+            <div class="info-card">
+                <div class="label">总页数</div>
+                <div class="value" id="infoPages">-</div>
+            </div>
+            <div class="info-card">
+                <div class="label">文件大小</div>
+                <div class="value" id="infoSize">-</div>
+            </div>
+            <div class="info-card">
+                <div class="label">签章数</div>
+                <div class="value" id="infoSeals">0</div>
+            </div>
+        </div>
+
+        <!-- 文档显示区 -->
+        <div class="doc-container" style="margin-top: 16px;">
+            <div class="doc-header">
+                <span class="doc-title" id="docTitle">未打开文档</span>
+                <button class="query-btn" onclick="if(window.OFD_Plugin) window.OFD_Plugin.ShowSearchDialog()">查询</button>
+                <div class="page-nav">
+                    <span style="font-size: 12px; color: #999;">页</span>
+                    <input type="number" id="pageInput" min="1" value="0" onchange="goPage(this.value)" />
+                    <span style="font-size: 12px; color: #999;">/ <span id="totalPages">0</span></span>
+                </div>
+            </div>
+            <div class="doc-body">
+                <div id="spinner">
+                    <div class="loading-icon">⟳</div>
+                    <div>引擎加载中...</div>
+                    <div id="status">正在加载 PDFium WASM 模块…</div>
+                </div>
+                <div id="screen"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 印章选择弹框 -->
+    <div class="modal-overlay" id="sealModal">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3>选择印章</h3>
+                <button class="modal-close" onclick="closeModal('sealModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="seal-form-group">
+                    <label>印章图片 (PNG/JPG)</label>
+                    <input type="file" id="sealImageFile" accept="image/png,image/jpeg" onchange="previewSealImage(this)">
+                    <div class="seal-preview" id="sealPreview">
+                        <div class="placeholder">选择图片上传<br>或使用默认印章</div>
+                    </div>
+                </div>
+                <div class="seal-form-group">
+                    <label>印章名称</label>
+                    <input type="text" id="inputSealName" placeholder="如: 公章 / 合同专用章" value="电子印章">
+                </div>
+                <div class="seal-form-group">
+                    <label>签署人</label>
+                    <input type="text" id="inputSignerName" placeholder="请输入签署人姓名" value="测试用户">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button onclick="closeModal('sealModal')">取消</button>
+                <button class="btn-primary" onclick="confirmSeal()">确认落章</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast 通知 -->
+    <div id="toast"></div>
+
+    <!-- ====== 第1步: 加载 PDFium WASM (必须先于 Rust WASM 加载) ====== -->
+    <script>
+        // 状态跟踪
+        window.__pdfiumReady = false;
+        window.__pdfiumModule = null;
+
+        document.getElementById('status').textContent = '正在加载 PDFium 渲染引擎…';
+        console.log('[pdfium] 开始加载 PDFium WASM 模块…');
+    </script>
+    <script src="pdfium.js"></script>
+    <script>
+        // PDFium 加载完成后, pdfium.js 会在全局注册 PDFiumModule() 工厂函数
+        PDFiumModule().then(function(pdfiumModule) {
+            window.__pdfiumModule = pdfiumModule;
+            window.__pdfiumReady = true;
+            console.log('[pdfium] PDFium WASM 模块加载完成');
+            document.getElementById('status').textContent = 'PDFium 就绪, 正在加载签章引擎…';
+
+            // 触发自定义事件, 通知 Rust WASM 加载脚本
+            window.dispatchEvent(new Event('pdfium-ready'));
+        }).catch(function(err) {
+            console.error('[pdfium] PDFium 加载失败:', err);
+            document.getElementById('status').textContent = 'PDFium 加载失败: ' + err.message;
+        });
+    </script>
+
+    <!-- ====== 第2步: 加载 Rust WASM 签章引擎 ====== -->
+    <script type="module">
+        // 等待 PDFium 就绪后再加载 Rust WASM
+        async function waitForPdfium() {
+            if (window.__pdfiumReady) return;
+            return new Promise((resolve) => {
+                if (window.__pdfiumReady) { resolve(); return; }
+                window.addEventListener('pdfium-ready', resolve, { once: true });
+            });
+        }
+
+        // 带超时的 fetch — 防止某些 CDN (如 raw.githubusercontent.com) 被墙后
+        // 请求永久挂起, 导致页面一直卡在"加载资源中"
+        function fetchWithTimeout(url, timeoutMs = 10000) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            return fetch(url, { signal: controller.signal, mode: 'cors' })
+                .finally(() => clearTimeout(timer));
+        }
+
+        // ============================================================
+        // 中文字体处理 —— 全部由 Rust 层完成
+        // ------------------------------------------------------------
+        // PDF 里「未内嵌轮廓」的 CJK 字体由 Rust 的 font_embed 模块处理：
+        // 它在 load_file 阶段把字体真正**嵌进 PDF 本身**（重写 FontFile2 + /W 字宽表），
+        // 之后 PDFium 按常规内嵌字体渲染，不需要任何运行时字体提供器。
+        //
+        // 历史上这里曾有一套 JS 端字体提供器（跨模块往 PDFium 函数表打补丁 +
+        // 7 个 FPDF_SYSFONTINFO 回调 + 字体替换判定，共 326 行）。经逐像素对比验证：
+        // 禁用它与启用它渲染结果**完全一致**，说明它对最终画面零贡献，故整体移除。
+        //
+        // 字体字节仍由 JS 取回（网络/文件 IO 属于宿主职责），但只做一件事：
+        // 交给 Rust 的 register_font() 存入引擎字体注册表，供 font_embed 取用。
+        // ============================================================
+        window.__customFontBytes = null;   // 仅作为"字体是否已加载"的状态标记
+
+
+        async function bootWasm() {
+            try {
+                await waitForPdfium();
+                console.log('[boot] PDFium 已就绪, 开始加载 Rust WASM 引擎');
+
+                const cacheBuster = '?v=' + Date.now();
+                const wasmBindings = await import('./pkg/dianju_wasm_seal.js' + cacheBuster);
+                // 关键: 给 wasm 二进制也加同一个 cacheBuster。
+                // 否则浏览器会命中旧的 dianju_wasm_seal_bg.wasm 缓存, 造成
+                // "新 JS 胶水层 + 旧 wasm 二进制" 版本错配 → initialize_pdfium_render
+                // 返回 false, 后续回调 trampoline 触发 RuntimeError: unreachable。
+                await wasmBindings.default({ module_or_path: './pkg/dianju_wasm_seal_bg.wasm' + cacheBuster });
+                console.log('[boot] Rust WASM 引擎加载成功');
+
+                // 关键: 调用 pdfium-render 导出的 initialize_pdfium_render()
+                // 参数1: PDFium 的 Emscripten 模块对象 (由 pdfium.js 加载)
+                // 参数2: 本 Rust WASM 模块对象 (wasm-bindgen 导出模块, 必须包含 read_block_from_callback_wasm 等回调函数)
+                // 参数3: debug — 是否开启详细日志
+                if (typeof wasmBindings.initialize_pdfium_render === 'function') {
+                    // 将 wasm-bindgen 导出模块转为普通 JS 对象作为 local_wasm_module
+                    // pdfium-render 需要从中查找 read_block_from_callback_wasm / write_block_from_callback_wasm 等回调函数
+                    const localModule = Object.fromEntries(
+                        Object.entries(wasmBindings).filter(([k]) => k !== 'default')
+                    );
+                    const result = wasmBindings.initialize_pdfium_render(
+                        window.__pdfiumModule,
+                        localModule,
+                        true // 开启 debug 以便诊断问题
+                    );
+                    if (result) {
+                        console.log('[boot] PDFium 模块绑定成功');
+                    } else {
+                        console.error('[boot] PDFium 模块绑定失败, PDF 渲染将不可用');
+                    }
+                } else {
+                    console.warn('[boot] initialize_pdfium_render 未找到');
+                }
+
+                // ====== 第2.5步: 加载中文字体字节并交给 Rust ======
+                // PDFium WASM 不自带平台字体，PDF 里「未内嵌轮廓」的 CJK 字体需要一份
+                // 可用的字体文件作为替代轮廓。JS 只负责把文件取回来（网络/文件 IO 是宿主职责），
+                // 真正的「何时替换、怎么嵌入」全部由 Rust 的 font_embed 在 load_file 阶段完成。
+                console.log('[boot] 开始加载中文字体...');
+                try {
+                    let fontLoaded = false;
+                    const FONT_NAME = 'default';
+
+                    // 1. 优先本地字体文件（最可靠, 无网络依赖）
+                    //    本地已提供 fonts/NotoSansSC-Regular.otf (8.3MB SubsetOTF)
+                    try {
+                        const localResponse = await fetchWithTimeout('fonts/NotoSansSC-Regular.otf', 8000);
+                        if (localResponse.ok) {
+                            const fontData = new Uint8Array(await localResponse.arrayBuffer());
+                            wasmBindings.register_font(FONT_NAME, fontData);
+                            window.__customFontBytes = fontData;   // 状态标记: 字体已就绪
+                            fontLoaded = true;
+                            console.log('[boot] 本地字体加载成功, 大小:', fontData.length, 'bytes');
+                        }
+                    } catch (localErr) {
+                        console.log('[boot] 本地字体不可用, 尝试 CDN...', localErr.message);
+                    }
+
+                    // 2. jsdelivr CDN (notofonts 镜像, 对中国用户可达)
+                    //    注意: googlefonts/noto-cjk 的旧 OTF 路径已 404, 需用 notofonts 的 SubsetOTF
+                    if (!fontLoaded) {
+                        try {
+                            const cdnUrl = 'https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf';
+                            const cdnResponse = await fetchWithTimeout(cdnUrl, 15000);
+                            if (cdnResponse.ok) {
+                                const fontData = new Uint8Array(await cdnResponse.arrayBuffer());
+                                wasmBindings.register_font(FONT_NAME, fontData);
+                                window.__customFontBytes = fontData;
+                                fontLoaded = true;
+                                console.log('[boot] jsdelivr CDN 字体加载成功, 大小:', fontData.length, 'bytes');
+                            }
+                        } catch (cdnErr) {
+                            console.warn('[boot] jsdelivr CDN 加载失败:', cdnErr.message);
+                        }
+                    }
+
+                    if (!fontLoaded) {
+                        console.warn('[boot] ⚠️ 所有字体加载方式均失败, 未内嵌字体的中文 PDF 可能显示空白');
+                    }
+                } catch (fontError) {
+                    console.warn('[boot] ⚠️ 字体加载异常:', fontError.message, '— 中文 PDF 可能显示空白');
+                }
+
+                wasmBindings.init_application('spinner', 'screen', 'status');
+                console.log('[boot] 引擎初始化完成, 版本:', wasmBindings.version());
+
+                // 加载兼容桥接层
+                const { createOFDPlugin } = await import('./js/ofd_plugin.js');
+                const wasmModule = Object.fromEntries(
+                    Object.entries(wasmBindings)
+                        .filter(([k]) => k !== 'default')
+                );
+
+                window.OFD_Plugin = createOFDPlugin(wasmModule);
+                window._wasmReady = true;
+
+                document.getElementById('infoStatus').textContent = '就绪';
+                console.log('[boot] OFD_Plugin API 就绪');
+
+                if (window._onEngineReady) window._onEngineReady();
+            } catch (error) {
+                console.error('[boot] WASM 加载失败:', error);
+                document.getElementById('status').textContent = '引擎加载失败: ' + error.message;
+            }
+        }
+
+        bootWasm();
+    </script>
+
+    <!-- 应用逻辑 -->
+    <script>
+        let currentFile = null;
+        let totalPages = 0;
+        let currentPage = 0;
+        let isSelectingPoint = false;
+
+        window._onEngineReady = function() {
+            console.log('[app] 引擎就绪, 等待用户操作');
+            bindInteractionEvents();
+            bindSealInteraction();
+        };
+
+        // 文本搜索的 UI 与逻辑均在 Rust 层实现（查找弹框 + 全部标记/上一个/下一个），
+        // 前端只通过"查询"按钮调用 OFD_Plugin.ShowSearchDialog() 触发。
+
+        async function getPlugin() {
+            if (!window.OFD_Plugin) {
+                alert('引擎尚未加载完成，请稍候...');
+                throw new Error('引擎未就绪');
+            }
+            return window.OFD_Plugin;
+        }
+
+        function updatePageInfo(page, pages) {
+            currentPage = page;
+            totalPages = pages;
+            document.getElementById('pageInput').value = page + 1;
+            document.getElementById('totalPages').textContent = pages;
+            window.__wasm_current_page = page;
+        }
+
+        async function openFile() {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = '.pdf,.ofd';
+            input.onchange = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+
+                document.getElementById('status').textContent = '正在加载文件...';
+                const plugin = await getPlugin();
+
+                try {
+                    const arrayBuf = await file.arrayBuffer();
+                    const data = new Uint8Array(arrayBuf);
+
+                    // 【性能关键】先设置页面模式, 再加载文件。
+                    // LoadFile 内部会自动做一次全量渲染; 若先 LoadFile 再 SetPageMode,
+                    // 会因为"默认 FitWidth → 目标 Original"的配置变化再全量渲染一遍,
+                    // 同一份文档被逐页渲染两次(PDFium 位图 + putImageData), 打开耗时翻倍。
+                    // 此处文档尚未打开, SetPageMode 只更新配置、不会触发渲染。
+                    await plugin.SetPageMode(1, 100);
+
+                    await plugin.LoadFile(data, file.name);
+
+                    const pages = await plugin.GetPageCount();
+                    const size = await plugin.GetCurrFileSize();
+
+                    document.getElementById('docTitle').textContent = file.name;
+                    document.getElementById('infoStatus').textContent = '已打开';
+                    document.getElementById('infoPages').textContent = pages;
+                    document.getElementById('infoSize').textContent = size + ' KB';
+                    document.getElementById('signConfig').style.display = 'block';
+                    applyConfig(); // 自动应用默认配置到引擎
+
+                    // 读取已有签章数量
+                    try {
+                        const sealCount = await plugin.getSignaturesCount('');
+                        document.getElementById('infoSeals').textContent = sealCount;
+                        // 加载签章位置信息（用于右键菜单击测试）
+                        window.__sealInfo = [];
+                        const sealJson = await plugin.GetSealInfoJson();
+                        if (sealJson) {
+                            window.__sealInfo = JSON.parse(sealJson);
+                            console.log('[seal] 加载签章信息:', window.__sealInfo.length, '枚');
+                        }
+                    } catch (sealErr) {
+                        console.warn('[seal] 获取签章数失败:', sealErr.message);
+                    }
+
+                    updatePageInfo(0, pages);
+                } catch (e) {
+                    alert('文件加载失败: ' + e.message);
+                }
+            };
+            input.click();
+        }
+
+        async function nextPage() {
+            if (currentPage + 1 < totalPages) {
+                scrollToPage(currentPage + 1, true);
+            }
+        }
+
+        async function prevPage() {
+            if (currentPage > 0) {
+                scrollToPage(currentPage - 1, true);
+            }
+        }
+
+        async function goPage(val) {
+            const page = parseInt(val, 10) - 1;
+            if (isNaN(page) || page < 0 || page >= totalPages) return;
+            const plugin = await getPlugin();
+            await plugin.SetCurrPage(page);
+            scrollToPage(page, false);
+        }
+
+        async function zoomIn() {
+            const plugin = await getPlugin();
+            await plugin.performClick('view_zoomin');
+        }
+
+        async function zoomOut() {
+            const plugin = await getPlugin();
+            await plugin.performClick('view_zoomout');
+        }
+
+        async function fitWidth() {
+            const plugin = await getPlugin();
+            await plugin.SetPageMode(2, 100);
+        }
+
+        async function saveFile() {
+            const plugin = await getPlugin();
+            const format = document.getElementById('fileFormat').value;
+            const fileName = 'signed_document.' + format;
+
+            showToast('正在保存并嵌入签名...');
+
+            const result = await plugin.SaveTo(fileName, format, 0);
+            if (result === '1') {
+                // 获取文档数据并下载
+                const docData = await plugin.GetDocumentData();
+                if (docData && docData.length > 0) {
+                    const blob = new Blob([docData], { type: 'application/' + format });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = fileName;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                    showToast('文件已保存并下载 (' + format.toUpperCase() + ', ' + (docData.length / 1024).toFixed(1) + ' KB)');
+
+                    // 更新签章计数
+                    try {
+                        const sealCount = await plugin.getSignaturesCount('');
+                        document.getElementById('infoSeals').textContent = sealCount;
+                        const sealJson = await plugin.GetSealInfoJson();
+                        if (sealJson) window.__sealInfo = JSON.parse(sealJson);
+                    } catch(e) {}
+                } else {
+                    showToast('保存成功，但获取文件数据失败');
+                }
+            } else {
+                showToast('保存失败');
+            }
+        }
+
+        // ============================================================
+        // 签章流程: 弹出印章选择 → 落章 → 嵌入签名
+        // ============================================================
+
+        let pendingSealImageB64 = '';
+
+        async function signSeal() {
+            pendingSealImageB64 = '';
+            document.getElementById('sealImageFile').value = '';
+            document.getElementById('sealPreview').innerHTML = '<div class="placeholder">选择图片上传<br>或使用默认印章</div>';
+            document.getElementById('sealModal').classList.add('active');
+        }
+
+        function previewSealImage(input) {
+            const file = input.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                pendingSealImageB64 = e.target.result;
+                document.getElementById('sealPreview').innerHTML = '<img src="' + e.target.result + '">';
+            };
+            reader.readAsDataURL(file);
+        }
+
+        /// 生成默认圆形印章 PNG (canvas → base64 data URL)
+        function generateDefaultSeal(text) {
+            const size = 120;
+            const canvas = document.createElement('canvas');
+            canvas.width = size;
+            canvas.height = size;
+            const ctx = canvas.getContext('2d');
+
+            // 透明背景
+            ctx.clearRect(0, 0, size, size);
+
+            // 外圈圆
+            ctx.strokeStyle = '#D81E06';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.arc(size / 2, size / 2, size / 2 - 5, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // 内圈
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.arc(size / 2, size / 2, size / 2 - 13, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // 中心五角星
+            ctx.fillStyle = '#D81E06';
+            ctx.font = 'bold 20px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('\u2605', size / 2, size / 2 - 14);
+
+            // 印章文字
+            ctx.fillStyle = '#D81E06';
+            ctx.font = '12px sans-serif';
+            const name = text || '电子签章';
+            ctx.fillText(name, size / 2, size / 2 + 14);
+
+            return canvas.toDataURL('image/png');
+        }
+
+        async function confirmSeal() {
+            const sealName = document.getElementById('inputSealName').value || '电子印章';
+            const signerName = document.getElementById('inputSignerName').value || '测试用户';
+            const algorithm = document.getElementById('algorithm').value;
+
+            // 确定印章图片
+            let sealImageDataUrl = pendingSealImageB64;
+            if (!sealImageDataUrl) {
+                // 未上传图片，生成默认印章
+                sealImageDataUrl = generateDefaultSeal(signerName);
+            }
+
+            // 提取纯 base64 (去掉 data URL 前缀)
+            const sealImageB64Clean = sealImageDataUrl.includes(',')
+                ? sealImageDataUrl.split(',')[1]
+                : sealImageDataUrl;
+
+            // 设置印章信息到 WASM 引擎
+            const plugin = await getPlugin();
+            plugin.SetCurrentSealInfo(sealName, sealImageB64Clean, signerName, algorithm);
+
+            closeModal('sealModal');
+
+            // 进入落章模式
+            isSelectingPoint = true;
+            await plugin.SelectPoint(sealImageDataUrl);
+            showToast('请在文档上点击落章位置');
+        }
+
+        /// 应用签署配置
+        function applyConfig() {
+            const algorithm = document.getElementById('algorithm').value;
+            const isSm2Seal = document.getElementById('isSm2Seal').checked;
+            const signMode = document.getElementById('signMode').value;
+            const fileFormat = document.getElementById('fileFormat').value;
+
+            const plugin = window.OFD_Plugin;
+            if (plugin && plugin.SetSignConfig) {
+                plugin.SetSignConfig(algorithm, isSm2Seal, signMode, fileFormat);
+                showToast('配置已应用: ' + algorithm.toUpperCase() + ' / ' + fileFormat.toUpperCase());
+            }
+        }
+
+        /// 嵌入数字签名 (不保存文件)
+        async function embedSignatures() {
+            const plugin = await getPlugin();
+            showToast('正在嵌入数字签名...');
+            try {
+                const count = await plugin.EmbedSignatures();
+                if (count > 0) {
+                    showToast('已嵌入 ' + count + ' 枚数字签名');
+                    const sealJson = await plugin.GetSealInfoJson();
+                    if (sealJson) window.__sealInfo = JSON.parse(sealJson);
+                    const sealCount = await plugin.getSignaturesCount('');
+                    document.getElementById('infoSeals').textContent = sealCount;
+                } else if (count === 0) {
+                    showToast('没有需要嵌入的签章');
+                } else {
+                    showToast('嵌入签名失败');
+                }
+            } catch(e) {
+                showToast('嵌入签名错误: ' + e.message);
+            }
+        }
+
+        /// Toast 通知
+        let __toastTimer = null;
+        function showToast(msg) {
+            const el = document.getElementById('toast');
+            if (!el) { alert(msg); return; }
+            el.textContent = msg;
+            el.style.display = 'block';
+            el.style.opacity = '1';
+            if (__toastTimer) clearTimeout(__toastTimer);
+            __toastTimer = setTimeout(() => {
+                el.style.opacity = '0';
+                setTimeout(() => { el.style.display = 'none'; }, 300);
+            }, 2800);
+        }
+
+        // ============================================================
+        // 连续滚动翻页 — 全部页面渲染后, 自然滚动浏览
+        // ============================================================
+
+        function getScrollContainer() {
+            return document.querySelector('.doc-body');
+        }
+
+        /// 获取当前可见的页面索引 (基于滚动位置)
+        function getVisiblePageIndex() {
+            const sc = getScrollContainer();
+            if (!sc) return 0;
+            const containerTop = sc.scrollTop;
+            const containerMid = containerTop + sc.clientHeight / 2;
+
+            // 遍历所有页面 canvas, 找到中点所在的那一页
+            const screen = document.getElementById('screen');
+            if (!screen) return 0;
+            const canvases = screen.querySelectorAll('canvas[data-page]');
+            for (const canvas of canvases) {
+                const pageIdx = parseInt(canvas.getAttribute('data-page'), 10);
+                const top = canvas.offsetTop;
+                const bottom = top + canvas.offsetHeight;
+                if (containerMid >= top && containerMid <= bottom) {
+                    return pageIdx;
+                }
+            }
+            // fallback: 最接近顶部的那页
+            return currentPage;
+        }
+
+        /// 滚动到指定页 (平滑动画)
+        function scrollToPage(pageIdx, smooth) {
+            const screen = document.getElementById('screen');
+            const sc = getScrollContainer();
+            if (!screen || !sc) return;
+
+            const canvas = screen.querySelector(`canvas[data-page="${pageIdx}"]`);
+            if (!canvas) return;
+
+            const targetTop = canvas.offsetTop;
+            if (smooth) {
+                sc.scrollTo({ top: targetTop, behavior: 'smooth' });
+            } else {
+                sc.scrollTop = targetTop;
+            }
+            currentPage = pageIdx;
+            updatePageInfo(pageIdx, totalPages);
+            // 目标页可能尚未渲染（惰性渲染），滚过去之后立刻补画
+            requestLazyRender();
+        }
+
+        /// 惰性渲染调度器
+        /// ------------------------------------------------------------
+        /// 打开文档时只渲染可视区附近的页, 其余页只有占位 canvas。
+        /// 滚动/翻页/缩放后调用引擎补画。用 rAF 节流 + 单飞标记,
+        /// 避免连续滚动时堆积大量调用。
+        let __lazyPending = false;
+        let __lazyRaf = 0;
+
+        function requestLazyRender() {
+            if (__lazyRaf) return;
+            __lazyRaf = requestAnimationFrame(async function() {
+                __lazyRaf = 0;
+                if (__lazyPending) return;
+                if (!window.OFD_Plugin || typeof window.OFD_Plugin.RenderVisiblePages !== 'function') return;
+                __lazyPending = true;
+                try {
+                    await window.OFD_Plugin.RenderVisiblePages();
+                } catch (e) {
+                    console.warn('[lazy] 补画失败:', e && e.message);
+                } finally {
+                    __lazyPending = false;
+                }
+            });
+        }
+
+        /// Rust 调用: 所有页面渲染完成后重新绑定
+        window.__wasm_on_pages_rendered = function() {
+            // 关闭可能残留的右键菜单（菜单由 Rust 层管理）
+            if (window.OFD_Plugin && typeof window.OFD_Plugin.HideSealContextMenu === 'function') {
+                window.OFD_Plugin.HideSealContextMenu();
+            }
+
+            const sc = getScrollContainer();
+            if (sc) {
+                // 渲染后滚动到之前记录的位置 (或顶部)
+                const targetPage = window.__wasm_last_page || 0;
+                scrollToPage(targetPage, false);
+            }
+
+            // 重新加载签章位置信息（页面重渲染后坐标可能会变）
+            (async function() {
+                try {
+                    const plugin = await getPlugin();
+                    const sealJson = await plugin.GetSealInfoJson();
+                    if (sealJson) {
+                        window.__sealInfo = JSON.parse(sealJson);
+                    }
+                } catch(e) { /* ignore */ }
+            })();
+        };
+
+        /// Rust 调用: 翻页时丝滑滚动到目标页
+        window.__wasm_scroll_to_page = function(page) {
+            window.__wasm_last_page = page;
+            scrollToPage(page, true);
+        };
+
+        function bindInteractionEvents() {
+            const sc = getScrollContainer();
+            if (!sc) return;
+
+            // 滚动时实时更新当前页码指示器
+            sc.addEventListener('scroll', function() {
+                if (isSelectingPoint) return;
+                const vis = getVisiblePageIndex();
+                if (vis !== currentPage) {
+                    currentPage = vis;
+                    document.getElementById('pageInput').value = vis + 1;
+                }
+                // 滚到哪里就补画到哪里（惰性渲染）
+                requestLazyRender();
+            }, { passive: true });
+
+            // 键盘: PageDown/PageUp 平滑滚动一页
+            document.addEventListener('keydown', function(e) {
+                if (isSelectingPoint) return;
+                if (e.key === 'PageDown') {
+                    e.preventDefault();
+                    if (currentPage + 1 < totalPages) {
+                        scrollToPage(currentPage + 1, true);
+                    }
+                } else if (e.key === 'PageUp') {
+                    e.preventDefault();
+                    if (currentPage > 0) {
+                        scrollToPage(currentPage - 1, true);
+                    }
+                }
+            });
+        }
+
+        // ============================================================
+        // 签章右键菜单交互
+        // ============================================================
+
+        function bindSealInteraction() {
+            const sc = getScrollContainer();
+            if (!sc) return;
+
+            // 用全局 contextmenu 事件捕获，避免每个 canvas 单独绑定
+            document.addEventListener('contextmenu', function(e) {
+                if (isSelectingPoint) return;
+
+                // 检查点击目标是否在 screen 容器内
+                const screen = document.getElementById('screen');
+                if (!screen) return;
+                if (!screen.contains(e.target)) return;
+
+                // 查找点击所在的 canvas (PDF 页面)
+                const canvas = e.target.closest('canvas[data-page]');
+                if (!canvas) return;
+
+                const pageIdx = parseInt(canvas.getAttribute('data-page'), 10);
+                if (isNaN(pageIdx)) return;
+
+                const rect = canvas.getBoundingClientRect();
+                const clickX = e.clientX - rect.left;
+                const clickY = e.clientY - rect.top;
+
+                const plugin = window.OFD_Plugin;
+                if (!plugin || typeof plugin.ShowSealContextMenu !== 'function') return;
+
+                // 命中/选中/右键菜单全部由引擎实现：命中则 Rust 层弹出"验证/属性"菜单
+                const hit = plugin.ShowSealContextMenu(
+                    pageIdx, rect.width, rect.height, clickX, clickY, e.clientX, e.clientY
+                );
+                if (hit) e.preventDefault();
+            });
+
+            // 左键点击签章 → 引擎层命中/选中并重绘红框；点空白或区域外 → 清除选中
+            document.addEventListener('click', function(e) {
+                if (e.button !== 0) return; // 仅处理左键
+
+                // 点的是 Rust 层的右键菜单或弹框 → 交给其自身处理
+                if (e.target.closest && (
+                    e.target.closest('#__seal_menu_root') ||
+                    e.target.closest('#__seal_verify_modal') ||
+                    e.target.closest('#__seal_prop_modal')
+                )) return;
+
+                const plugin = window.OFD_Plugin;
+                if (!plugin || typeof plugin.SelectSealAt !== 'function') return;
+
+                const screen = document.getElementById('screen');
+                if (!screen) return;
+
+                const canvas = screen.contains(e.target) ? e.target.closest('canvas[data-page]') : null;
+                const pageIdx = canvas ? parseInt(canvas.getAttribute('data-page'), 10) : NaN;
+                if (!canvas || isNaN(pageIdx)) {
+                    // 点空白/工具栏 → 清除选中（引擎重绘去掉红框）
+                    if (typeof plugin.ClearSealSelection === 'function') plugin.ClearSealSelection();
+                    return;
+                }
+
+                // 计算点击在 canvas 内的 CSS 相对坐标
+                const rect = canvas.getBoundingClientRect();
+                const clickX = e.clientX - rect.left;
+                const clickY = e.clientY - rect.top;
+
+                // 传入 canvas 的 CSS 显示尺寸与点击坐标：命中则引擎设选中并重绘，未命中自动清除
+                plugin.SelectSealAt(pageIdx, rect.width, rect.height, clickX, clickY);
+            });
+        }
+
+        /// 关闭弹框
+        function closeModal(id) {
+            document.getElementById(id).classList.remove('active');
+        }
+
+        // 落章回调
+        window.SelectPoint = async function(param, id) {
+            try {
+                const obj = JSON.parse(param);
+                const plugin = await getPlugin();
+                const page = obj.pageindex !== undefined ? obj.pageindex : await plugin.GetCurrentPage();
+
+                // 查找点击所在的 canvas，计算相对坐标
+                const screen = document.getElementById('screen');
+                const screenRect = screen.getBoundingClientRect();
+                const canvas = screen.querySelector('canvas[data-page="' + page + '"]');
+
+                let pointX, pointY;
+                if (canvas) {
+                    const canvasRect = canvas.getBoundingClientRect();
+                    const xInCanvas = obj.left - (canvasRect.left - screenRect.left);
+                    const yInCanvas = obj.top - (canvasRect.top - screenRect.top);
+                    // 转换为 50000 比例坐标系 (引擎内部: x_pt = x_raw / 50000.0 * 595.0)
+                    pointX = Math.floor((xInCanvas / canvasRect.width) * 50000);
+                    pointY = Math.floor((yInCanvas / canvasRect.height) * 50000);
+                } else {
+                    pointX = Math.floor((obj.left / screenRect.width) * 50000);
+                    pointY = Math.floor((obj.top / screenRect.height) * 50000);
+                }
+
+                const cPages = page + ',' + pointX + ',5,5,' + pointY;
+                const ret = await plugin.AddSeal(cPages, '', 'AUTO_ADD_SEAL_FROM_PATH');
+                if (ret !== 0 && ret !== -1) {
+                    document.getElementById('infoSeals').textContent =
+                        parseInt(document.getElementById('infoSeals').textContent || '0') + 1;
+                    // 刷新签章位置信息
+                    const sealJson = await plugin.GetSealInfoJson();
+                    if (sealJson) window.__sealInfo = JSON.parse(sealJson);
+                    showToast('落章成功，点击"保存"或"嵌入签名"完成签署');
+                } else {
+                    showToast('落章失败: ' + ret);
+                }
+                isSelectingPoint = false;
+                await plugin.CloseSelectPoint();
+            } catch (e) {
+                console.error('落章处理错误:', e);
+                isSelectingPoint = false;
+                showToast('落章错误: ' + e.message);
+            }
+        };
+
+        window.ExitSelectPoint = function() {
+            isSelectingPoint = false;
+        };
+
+        window.PageIndex = function(param, id) {
+            try {
+                const obj = JSON.parse(param);
+                const page = parseInt(obj.index || 0);
+                updatePageInfo(page, totalPages);
+            } catch (e) {
+                console.warn('PageIndex 解析失败:', e);
+            }
+            return JSON.stringify({ end: 1, tips: 'Stop operate!' });
+        };
+
+        // ============================================================
+        // 文档拖拽滚动：放大后可用鼠标拖拽上下左右移动
+        // ============================================================
+        (function initDragScroll() {
+            const container = document.querySelector('.doc-body');
+            if (!container) return;
+
+            let isDown = false;
+            let startX = 0, startY = 0;
+            let scrollLeft = 0, scrollTop = 0;
+
+            container.addEventListener('mousedown', (e) => {
+                // 不拦截按钮、输入框等可交互元素的点击；canvas 区域允许拖拽
+                if (e.target.closest('button, input, select, textarea, a')) return;
+                // 仅在内容可滚动时才进入拖拽模式
+                if (container.scrollWidth <= container.clientWidth && container.scrollHeight <= container.clientHeight) return;
+
+                isDown = true;
+                container.classList.add('dragging');
+                const rect = container.getBoundingClientRect();
+                startX = e.clientX - rect.left;
+                startY = e.clientY - rect.top;
+                scrollLeft = container.scrollLeft;
+                scrollTop = container.scrollTop;
+            });
+
+            container.addEventListener('mouseleave', () => {
+                isDown = false;
+                container.classList.remove('dragging');
+            });
+
+            container.addEventListener('mouseup', () => {
+                isDown = false;
+                container.classList.remove('dragging');
+            });
+
+            container.addEventListener('mousemove', (e) => {
+                if (!isDown) return;
+                e.preventDefault();
+                const rect = container.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                const walkX = (x - startX) * 1.2;
+                const walkY = (y - startY) * 1.2;
+                container.scrollLeft = scrollLeft - walkX;
+                container.scrollTop = scrollTop - walkY;
+            });
+        })();
+    </script>
+</body>
+</html>

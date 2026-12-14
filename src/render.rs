@@ -226,11 +226,25 @@ impl RenderEngine {
 
     // ===== 指针事件控制 =====
 
+    /// 切换全部页面 canvas 的 `pointer-events`。
+    ///
+    /// ## 为什么只改 `pointer-events` 而不是重写整个 `style`
+    ///
+    /// 旧实现读 `canvas.get_attribute("width/height")` 重建整条 style。但占位 canvas
+    /// 的后备缓冲是 **1×1**（见 `create_page_canvas`，为省内存故意的），于是
+    /// style 里被写成 `width: 1px; height: 1px` —— 进入落章模式的一瞬间，
+    /// 整篇文档的 canvas 全部塌成 1px，页面视觉上直接消失、滚动高度也跟着崩。
+    /// 真正决定布局尺寸的是 CSS 的 `width/height`（在 style 里），与 `width` 属性无关，
+    /// 因此这里只对 style 做单点修改。
+    ///
+    /// ## 为什么"关闭"时要移除属性而不是写 `none`
+    ///
+    /// 退出落章模式后 canvas 必须能继续接收点击（左键选中签章、右键弹验证菜单
+    /// 都依赖 `e.target` 命中 canvas）。旧实现写 `pointer-events: none`，点击会
+    /// 直接穿过 canvas 落到 `#screen` 上，命中测试就再也拿不到页码。
     pub fn set_pointer_events(&self, enabled: bool) -> Result<(), JsValue> {
-        // 对全部页面 canvas 设置 pointer-events
         let window = web_sys::window().ok_or(JsValue::from_str("无 window"))?;
         let document = window.document().ok_or(JsValue::from_str("无 document"))?;
-        let value = if enabled { "auto" } else { "none" };
 
         let container = document
             .get_element_by_id(&self.container_id)
@@ -240,12 +254,15 @@ impl RenderEngine {
         let mut child = container.first_element_child();
         while let Some(el) = child {
             if el.tag_name().to_lowercase() == "canvas" {
-                let w = el.get_attribute("width").unwrap_or_default();
-                let h = el.get_attribute("height").unwrap_or_default();
-                el.set_attribute("style", &format!(
-                    "display: block; margin: 0 auto; width: {}px; height: {}px; pointer-events: {};",
-                    w, h, value
-                )).ok();
+                if let Ok(html_el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
+                    let style = html_el.style();
+                    if enabled {
+                        style.set_property("pointer-events", "auto").ok();
+                    } else {
+                        // 移除即回到默认值 auto，正是我们要的"可交互"
+                        style.remove_property("pointer-events").ok();
+                    }
+                }
             }
             child = el.next_element_sibling();
         }
@@ -1989,6 +2006,18 @@ fn try_parse_axis_aligned_rect(data: &str) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// 解码 PNG 为 RGBA 像素数据 (用于印章渲染)
+///
+/// ## 为什么必须做反滤波
+///
+/// PNG 每一行行首都带一个 filter 字节（0=None / 1=Sub / 2=Up / 3=Average / 4=Paeth），
+/// 编码器会按行自适应选择能压得最小的那个。旧实现直接 `skip filter byte` 当 None 处理，
+/// 于是只要某行用了 Sub/Up/Average/Paeth，解出来的像素就是"相对差值"而不是真实颜色 ——
+/// 表现为印章画出来只剩零散红点、大部分透明（真实场景：浏览器 canvas 导出的 PNG
+/// 几乎每一行都不是 filter 0）。
+///
+/// 这里按 PNG 规范（RFC 2083 §6）逐行重建：
+///   - 前置行 prev、当前行 cur 都是**未滤波**的字节流
+///   - 每个字节按 filter 类型反推原值后再写入 cur
 fn decode_png_to_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -1999,25 +2028,32 @@ fn decode_png_to_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut height = 0u32;
     let mut bit_depth = 0u8;
     let mut color_type = 0u8;
+    let mut interlace = 0u8;
     let mut idat_data: Vec<u8> = Vec::new();
 
-    while pos < data.len() {
-        if pos + 8 > data.len() { break; }
-        let length = u32::from_be_bytes([data[pos], data[pos+1], data[pos+2], data[pos+3]]) as usize;
-        let chunk_type = &data[pos+4..pos+8];
+    while pos + 8 <= data.len() {
+        let length = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let chunk_type = &data[pos + 4..pos + 8];
         let chunk_data_start = pos + 8;
 
-        if chunk_data_start + length > data.len() { break; }
+        if chunk_data_start + length > data.len() {
+            break;
+        }
 
         match chunk_type {
             b"IHDR" => {
-                width = u32::from_be_bytes([data[chunk_data_start], data[chunk_data_start+1], data[chunk_data_start+2], data[chunk_data_start+3]]);
-                height = u32::from_be_bytes([data[chunk_data_start+4], data[chunk_data_start+5], data[chunk_data_start+6], data[chunk_data_start+7]]);
-                bit_depth = data[chunk_data_start+8];
-                color_type = data[chunk_data_start+9];
+                let d = &data[chunk_data_start..];
+                if d.len() < 13 {
+                    return None;
+                }
+                width = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+                height = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+                bit_depth = d[8];
+                color_type = d[9];
+                interlace = d[12];
             }
             b"IDAT" => {
-                idat_data.extend_from_slice(&data[chunk_data_start..chunk_data_start+length]);
+                idat_data.extend_from_slice(&data[chunk_data_start..chunk_data_start + length]);
             }
             b"IEND" => break,
             _ => {}
@@ -2045,36 +2081,90 @@ fn decode_png_to_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         _ => return None,
     };
 
-    let stride = width as usize * bytes_per_pixel;
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    let mut raw_pos = 0;
+    // 暂不支持隔行扫描（Adam7）。浏览器 canvas 导出的 PNG 一定是 non-interlaced，
+    // 这里保险起见直接拒绝，避免画出错位的图。
+    if interlace != 0 {
+        return None;
+    }
 
-    for _y in 0..height as usize {
-        if raw_pos >= raw.len() { break; }
-        raw_pos += 1; // skip filter byte (忽略 PNG 滤镜, 简化处理)
-        let row_start = raw_pos;
-        for _x in 0..width as usize {
-            let px = row_start + _x * bytes_per_pixel;
-            if px + bytes_per_pixel > raw.len() { break; }
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w * bytes_per_pixel;
+    let need = h * (stride + 1);
+    if raw.len() < need {
+        return None;
+    }
+
+    // 逐行反滤波：cur / prev 都是未滤波字节流
+    let mut cur = vec![0u8; stride];
+    let mut prev = vec![0u8; stride];
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    let bpp = bytes_per_pixel;
+
+    for y in 0..h {
+        let row_off = y * (stride + 1);
+        let filter = raw[row_off];
+        let src = &raw[row_off + 1..row_off + 1 + stride];
+        cur.copy_from_slice(src);
+
+        match filter {
+            0 => { /* None：原样 */ }
+            1 => {
+                // Sub：左邻
+                for i in bpp..stride {
+                    cur[i] = cur[i].wrapping_add(cur[i - bpp]);
+                }
+            }
+            2 => {
+                // Up：上邻
+                for i in 0..stride {
+                    cur[i] = cur[i].wrapping_add(prev[i]);
+                }
+            }
+            3 => {
+                // Average：(左 + 上) / 2
+                for i in 0..stride {
+                    let left = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
+                    let up = prev[i] as u16;
+                    cur[i] = cur[i].wrapping_add(((left + up) / 2) as u8);
+                }
+            }
+            4 => {
+                // Paeth：取左/上/左上中最接近 (左+上-左上) 的那个
+                for i in 0..stride {
+                    let a = if i >= bpp { cur[i - bpp] as i16 } else { 0 };
+                    let b = prev[i] as i16;
+                    let c = if i >= bpp { prev[i - bpp] as i16 } else { 0 };
+                    let p = a + b - c;
+                    let pa = (p - a).abs();
+                    let pb = (p - b).abs();
+                    let pc = (p - c).abs();
+                    let pred = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c };
+                    cur[i] = cur[i].wrapping_add(pred as u8);
+                }
+            }
+            _ => return None,
+        }
+
+        // 行数据 → RGBA
+        for x in 0..w {
+            let o = x * bpp;
             match color_type {
-                2 => { // RGB → RGBA
-                    rgba.extend_from_slice(&[raw[px], raw[px+1], raw[px+2], 255]);
-                }
-                6 => { // RGBA
-                    rgba.extend_from_slice(&raw[px..px+4]);
-                }
-                0 => { // Gray → RGBA
-                    let g = raw[px];
+                2 => rgba.extend_from_slice(&[cur[o], cur[o + 1], cur[o + 2], 255]),
+                6 => rgba.extend_from_slice(&[cur[o], cur[o + 1], cur[o + 2], cur[o + 3]]),
+                0 => {
+                    let g = cur[o];
                     rgba.extend_from_slice(&[g, g, g, 255]);
                 }
-                4 => { // Gray+Alpha → RGBA
-                    let g = raw[px];
-                    rgba.extend_from_slice(&[g, g, g, raw[px+1]]);
+                4 => {
+                    let g = cur[o];
+                    rgba.extend_from_slice(&[g, g, g, cur[o + 1]]);
                 }
-                _ => {}
+                _ => return None,
             }
         }
-        raw_pos = row_start + stride;
+
+        prev.copy_from_slice(&cur);
     }
 
     Some((width, height, rgba))
