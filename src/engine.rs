@@ -88,6 +88,7 @@ impl DocumentEngine {
             search_show_all: false,
             search_hit_count: 0,
             page_sizes: Vec::new(),
+            builtin_seal_count: 0,
         };
 
         Ok(())
@@ -1103,7 +1104,7 @@ impl DocumentEngine {
         .to_string()
     }
 
-    /// 删除指定注释（印章）
+    /// 删除指定注释（印章）—— 参数为**数组下标**（兼容 OFD_Plugin 契约）
     pub fn delete_note(&mut self, note_id: &str) -> Result<i32, String> {
         if let Ok(idx) = note_id.parse::<usize>() {
             if idx < self.state.seals.len() {
@@ -1118,6 +1119,27 @@ impl DocumentEngine {
             }
         }
         Err(format!("未找到印章: {}", note_id))
+    }
+
+    /// 按印章 id 删除（右键菜单用）。
+    ///
+    /// `delete_note` 的参数是**数组下标**，而右键菜单拿到的是印章自身的 `id`。
+    /// 只做“添加”时二者恰好一致，但经过删除/撤销后数组下标会与 id 错位，
+    /// 直接透传会删错印章。这里按 id 查真实下标后再删。
+    pub fn delete_seal_by_id(&mut self, id: i64) -> Result<i32, String> {
+        let idx = self
+            .state
+            .seals
+            .iter()
+            .position(|s| s.id as i64 == id)
+            .ok_or_else(|| format!("未找到印章 id={}", id))?;
+        let removed = self.state.seals.remove(idx);
+        self.state.seal_count = self.state.seals.len() as u32;
+        if self.state.selected_seal == Some(removed.id) {
+            self.state.selected_seal = None;
+        }
+        self.record_delete(idx, removed);
+        Ok(1)
     }
 
     /// 记录一次"添加印章"操作, 供撤销使用 (同时清空重做栈)
@@ -1162,6 +1184,10 @@ impl DocumentEngine {
                 }
             }
             self.state.seal_count = self.state.seals.len() as u32;
+            // 撤销必然改变印章集合: 选中态可能指向已不存在的印章。
+            // 且新印章的 id 由 `seals.len()` 生成 (见 seal.rs::add_seal), 撤销后会复用到
+            // 同一 id, 若不清空则会错误地高亮下一个落章。统一清空最安全。
+            self.state.selected_seal = None;
             true
         } else {
             false
@@ -1186,6 +1212,8 @@ impl DocumentEngine {
                 }
             }
             self.state.seal_count = self.state.seals.len() as u32;
+            // 同 undo(): 印章集合变了, 旧选中 id 可能已失效或被复用。
+            self.state.selected_seal = None;
             true
         } else {
             false

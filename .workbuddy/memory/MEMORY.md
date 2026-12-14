@@ -98,8 +98,7 @@ NotoSansSC 的 CID。加载链路: lib.rs load_file → preprocess_pdf_for_cjk �
   注意: 该 managed python 的 venv 用 `Scripts/` 而非 `bin/`, 且直接用 `-m pip` 更简单可靠。
 
 
-## 中文空白问题最终链路 (2026-07-09, JS 端跨模块字体提供器)
-未嵌入中文字体的 PDF（如 sample.pdf 用 /STSong-Light Type0 CID 未嵌入）必须靠 JS 端
+## 中文空白问题最终链路 (2026-07-09, JS 端跨模块字体提供器)未嵌入中文字体的 PDF（如 sample.pdf 用 /STSong-Light Type0 CID 未嵌入）必须靠 JS 端
 `installChineseFontProvider()`（index.html）把字体回调装进 PDFium 函数表才能渲染。
 已嵌入字体的 PDF（如阳光电源订单用嵌入 DengXian TrueType）不走这条路，永远正常。
 
@@ -147,3 +146,18 @@ crypto.rs 中 SM2/SM3/SM4 已从假实现替换为 libsm crate 真实现:
 - lib.rs 新增 WASM 导出: `sm3_hash`, `sm2_sign`, `sm2_verify`, `get_sm2_pubkey`, `sm4_encrypt`, `sm4_decrypt`
 - 测试脚本: `tools/test_crypto_real.cjs` (Node.js, 18/18 通过)
 - 无需新增 Cargo.toml 依赖, libsm 0.6.1 已在依赖中
+
+## 已签文档只读态 (2026-12-14, 方案 B)
+文档自带签章 = 已被别人签过的成品文件 → **照常渲染但禁止再落章**，
+顶部常驻不可关闭的黄色警告条。
+- 判定唯一依据: `types.rs` 的 `builtin_seal_count`（只统计文件原有签章，不含本次新落的）
+- `src/ofd_seals.rs`（新建 ~528 行）三层兜底解析 OFD 签章:
+  `OFD.xml <Signs>/<SignID>` → 扫 `Signs/*.xml` → `PageAnnot Type=Seal/Stamp`；
+  `Boundary` 单位 **mm**，`MM_TO_PT = 2.834_645_669_291_338`
+- 四层拦截落章: `btnSign.disabled` → `openSealModal()` → `confirmSeal()` →
+  引擎 `AddSeal` 返回 **-2**（最后一层防控制台绕过）
+- `syncSignedUI()` 挂在 `syncDocUI()` 末尾，按钮/菜单禁用态永远跟随只读态
+- 教训: **单向 disable 必须有对应 enable 并纳入统一 sync**，否则换文档后状态泄漏
+  （本轮「仅嵌入签名」菜单项就踩了这个）
+- 测试样本生成器 `scripts/make_signed_samples.py`；验证 `test/verify-signed-readonly.mjs` 38/38
+

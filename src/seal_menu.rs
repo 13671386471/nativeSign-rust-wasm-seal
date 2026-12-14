@@ -117,15 +117,21 @@ pub fn hide() {
     }
 }
 
-/// 显示右键菜单（"验证" / "属性"），全部由 Rust 构建
+/// 显示右键菜单（"验证" / "属性" / "删除"），全部由 Rust 构建
 pub fn show(seal_json: &str, client_x: f64, client_y: f64) -> Result<(), JsValue> {
     let d = doc()?;
     remove_by_id(&d, MENU_ID);
     MENU_KEEP.with(|k| k.borrow_mut().clear());
 
+    // 从上下文里取出印章 id，供「删除印章」回调使用。
+    // serde_json 已在依赖里，且 ctx 由 lib.rs 构造，含 "id" 字段。
+    let seal_id: Option<i64> = serde_json::from_str::<serde_json::Value>(seal_json)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|i| i.as_i64()));
+
     let (vw, vh) = viewport();
     let menu_w = 120.0;
-    let menu_h = 84.0;
+    let menu_h = 118.0;
     let left = client_x.min(vw - menu_w - 8.0).max(8.0);
     let top = client_y.min(vh - menu_h - 8.0).max(8.0);
 
@@ -138,6 +144,8 @@ pub fn show(seal_json: &str, client_x: f64, client_y: f64) -> Result<(), JsValue
   <div id="__seal_menu_verify" style="padding:10px 18px;cursor:pointer;">验证</div>
   <div style="height:1px;background:#f0f0f0;"></div>
   <div id="__seal_menu_prop" style="padding:10px 18px;cursor:pointer;">属性</div>
+  <div style="height:1px;background:#f0f0f0;"></div>
+  <div id="__seal_menu_delete" style="padding:10px 18px;cursor:pointer;color:#d93026;">删除印章</div>
 </div>"#,
         left = left,
         top = top,
@@ -190,7 +198,40 @@ pub fn show(seal_json: &str, client_x: f64, client_y: f64) -> Result<(), JsValue
         MENU_KEEP.with(|k| k.borrow_mut().push(cb));
     }
 
+    // 删除印章
+    // 子模块可直接使用 crate 根的私有 with_engine / refresh_render（同 crate 内可见）。
+    if let Some(btn) = d.get_element_by_id("__seal_menu_delete") {
+        let root = root_el.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if let Some(parent) = root.parent_node() {
+                let _ = parent.remove_child(&root);
+            }
+            if let Some(id) = seal_id {
+                let ok = crate::with_engine(|e| e.doc.delete_seal_by_id(id).is_ok());
+                if ok {
+                    crate::refresh_render();
+                    // 通知前端刷新签章列表/徽标/角标（引擎重绘不会自动同步 JS 侧状态）
+                    notify_front_seals_changed();
+                }
+            }
+        });
+        btn.unchecked_ref::<web_sys::EventTarget>()
+            .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+        MENU_KEEP.with(|k| k.borrow_mut().push(cb));
+    }
+
     Ok(())
+}
+
+/// 调用前端注册的钩子，让 JS 侧重新拉取签章列表。
+/// 由 index.html 提供 `window.__wasm_on_seals_changed`。
+fn notify_front_seals_changed() {
+    let Some(win) = web_sys::window() else { return };
+    if let Ok(v) = js_sys::Reflect::get(&win, &JsValue::from_str("__wasm_on_seals_changed")) {
+        if let Ok(f) = v.dyn_into::<js_sys::Function>() {
+            let _ = f.call0(&JsValue::NULL);
+        }
+    }
 }
 
 fn append_modal(d: &Document, id: &str, width: f64, html: &str) -> Result<Element, JsValue> {

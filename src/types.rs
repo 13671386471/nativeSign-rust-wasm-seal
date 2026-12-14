@@ -156,6 +156,11 @@ pub struct DocState {
     /// 各页物理尺寸 (宽, 高)，单位 pt/px。加载时按原始文档缓存，
     /// 供命中测试、落章夹取等使用（避免重复解析、并兼容 MediaBox 继承/间接引用）。
     pub page_sizes: Vec<(f64, f64)>,
+    /// 文档**自带**的签章数量（加载时解析得出，非本次会话新落的章）。
+    ///
+    /// 大于 0 说明这是一份已被签署过的文件，前端据此进入只读态并禁止再次签署，
+    /// 引擎侧 `add_seal` 也会据此拒绝落章（防绕过）。
+    pub builtin_seal_count: u32,
 }
 
 impl Default for DocState {
@@ -183,6 +188,7 @@ impl Default for DocState {
             search_show_all: false,
             search_hit_count: 0,
             page_sizes: Vec::new(),
+            builtin_seal_count: 0,
         }
     }
 }

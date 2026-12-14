@@ -52,6 +52,7 @@ mod render;
 mod utils;
 mod ofd_parser;
 mod ofd_sign;
+mod ofd_seals;
 mod font_provider;
 mod font_embed;
 mod search_ui;
@@ -206,9 +207,15 @@ pub async fn load_file(file_data: Vec<u8>, file_name: &str) -> Result<String, Js
         };
 
         // 第一步：在原始数据上解析已有签章（预处理可能损坏 PDF 结构）
-        let existing_seals = match parsed.as_ref() {
-            Some(pdf) => engine::DocumentEngine::parse_signatures_from_doc(pdf),
-            None => Vec::new(),
+        // PDF 走 /Annots 解析（Widget+Sig / Stamp），OFD 走 Signs/Sign_N.xml 解析。
+        // 两者都必须在**原始字节**上做：字体嵌入预处理会重写 PDF 结构。
+        let existing_seals = if is_pdf {
+            match parsed.as_ref() {
+                Some(pdf) => engine::DocumentEngine::parse_signatures_from_doc(pdf),
+                None => Vec::new(),
+            }
+        } else {
+            ofd_seals::parse_builtin_seals(&file_data)
         };
 
         // 页面尺寸从原始字节计算并缓存：横向页/继承 MediaBox 时，
@@ -268,14 +275,21 @@ pub async fn load_file(file_data: Vec<u8>, file_name: &str) -> Result<String, Js
 
         // 第四步：恢复已有签章统计（覆盖预处理文件上的空结果）
         if !existing_seals.is_empty() {
+            let n = existing_seals.len() as u32;
             engine.doc.state.seals = existing_seals;
-            engine.doc.state.seal_count = engine.doc.state.seals.len() as u32;
+            engine.doc.state.seal_count = n;
             engine.doc.state.signed_count = engine.doc.state.seals.iter()
                 .filter(|s| s.signed)
                 .count() as u32;
+            // 记录「自带签章数」：前端据此进入只读态，引擎侧 add_seal 据此拒绝落章。
+            // 注意这个值必须在这里写（而不是从 seal_count 读），因为后续撤销/删除会改动
+            // seal_count，而 builtin_seal_count 要始终保持加载时的原始值。
+            engine.doc.state.builtin_seal_count = n;
             web_sys::console::log_1(&format!(
-                "[load_file] 恢复 {} 枚已有签章", engine.doc.state.seal_count
+                "[load_file] 文档自带 {} 枚签章（已签文件，进入只读态）", n
             ).into());
+        } else {
+            engine.doc.state.builtin_seal_count = 0;
         }
 
         Ok("1".to_string())
@@ -297,6 +311,15 @@ pub fn is_opened() -> i32 {
     with_engine(|engine| {
         if engine.doc.is_opened() { 1 } else { 0 }
     })
+}
+
+/// 文档**自带**的签章数量（加载时从文件结构解析，不含本次会话新落的章）。
+///
+/// 大于 0 表示这是一份已被签署过的文件。前端据此进入只读态（禁用签章入口、
+/// 顶部常驻黄色警告条），引擎侧 `add_seal` 也会拒绝落章以防绕过。
+#[wasm_bindgen]
+pub fn get_builtin_seal_count() -> u32 {
+    with_engine(|engine| engine.doc.state.builtin_seal_count)
 }
 
 /// 获取总页数
@@ -546,6 +569,18 @@ pub async fn delete_note(note_id: &str) -> i32 {
     })
 }
 
+/// 按印章 id 删除 —— 供右键菜单与前端「删除」入口使用。
+/// 与 `delete_note` 的区别：后者参数是数组下标，本函数按印章自身 id 定位，
+/// 在经历过删除/撤销导致下标错位时仍能删对。
+#[wasm_bindgen]
+pub async fn delete_seal_by_id(id: i32) -> i32 {
+    let r = with_engine(|engine| engine.doc.delete_seal_by_id(id as i64).unwrap_or(-1));
+    if r > 0 {
+        refresh_render();
+    }
+    r
+}
+
 // ---- 印章操作 API ----
 
 /// 创建印章数据
@@ -566,6 +601,16 @@ pub async fn get_create_seal(
 /// 添加印章到文档
 #[wasm_bindgen]
 pub async fn add_seal(c_pages: &str, _reserved: &str, _mode: &str) -> i32 {
+    // 防绕过守卫：已签章文档禁止再次落章。
+    // 前端会禁用签章按钮，但控制台仍可直接调 AddSeal，所以必须在引擎侧再拦一道。
+    let blocked = with_engine(|engine| engine.doc.state.builtin_seal_count > 0);
+    if blocked {
+        web_sys::console::error_1(
+            &"[add_seal] 文档自带签章，已拒绝再次落章".into()
+        );
+        return -2;
+    }
+
     let result = with_engine(|engine| {
         if let Some(seal_info) = &engine.current_seal_info {
             let sign_data = seal_info.sign_data.as_deref().unwrap_or("");

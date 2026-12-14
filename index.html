@@ -18,6 +18,9 @@
     --danger:#c92a2a;
     --danger-weak:#fdecec;
     --danger-line:#f7d4d4;
+    --warn:#a16207;
+    --warn-weak:#fef8e6;
+    --warn-line:#f5e3b3;
     --shadow-1:0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.10);
     --shadow-2:0 2px 6px rgba(16,24,40,.06), 0 12px 32px rgba(16,24,40,.10);
     --shadow-3:0 8px 16px rgba(16,24,40,.08), 0 24px 60px rgba(16,24,40,.18);
@@ -37,6 +40,30 @@
   ::-webkit-scrollbar-track{background:transparent;}
 
   .app{display:flex;flex-direction:column;height:100%;}
+
+  /* ================= 已签章只读警告条（常驻，不可关闭） ================= */
+  .signed-bar{
+    display:none;                     /* 默认隐藏，JS 按需显示 */
+    flex:0 0 auto;
+    align-items:center; gap:9px;
+    padding:9px 16px;
+    background:var(--warn-weak);
+    border-bottom:1px solid var(--warn-line);
+    color:var(--warn);
+    font-size:12.5px; line-height:1.45;
+    position:relative; z-index:29;
+  }
+  .signed-bar.show{display:flex;}
+  .signed-bar .sb-ico{flex:0 0 auto;display:grid;place-items:center;opacity:.9;}
+  .signed-bar b{font-weight:650;}
+  .signed-bar .sb-tag{
+    flex:0 0 auto;margin-left:2px;
+    padding:1.5px 7px;border-radius:5px;
+    background:#f6e7b8;border:1px solid #eddba0;
+    font-size:11px;font-weight:650;color:#8a5a00;
+    white-space:nowrap;
+  }
+  .signed-bar .sb-tail{color:#96702a;}
 
   /* ================= 顶栏 ================= */
   .topbar{
@@ -71,6 +98,15 @@
     max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   }
   .doc-chip .fname.is-empty{color:var(--ink-3);font-weight:400;}
+  /* 已签成品：文件名后跟一枚不可关闭的小黄标，与顶部警告条呼应 */
+  .doc-chip .fname.is-signed::after{
+    content:'已签章';
+    display:inline-block;margin-left:7px;
+    padding:1px 6px;border-radius:4px;
+    background:#f6e7b8;border:1px solid #eddba0;
+    color:#8a5a00;font-size:10.5px;font-weight:650;
+    vertical-align:1px;white-space:nowrap;
+  }
 
   .seal-badge{
     display:inline-flex;align-items:center;gap:5px;
@@ -112,6 +148,9 @@
   .btn.ghost:hover{background:#f1f5f9;}
   .btn:disabled{opacity:.45;cursor:not-allowed;}
   .btn:disabled:hover{border-color:var(--line);background:var(--surface);color:var(--ink-2);}
+  /* .btn.primary:hover 优先级高于 .btn:disabled:hover，单独压住，否则禁用态悬停仍变蓝 */
+  .btn.primary:disabled{background:var(--surface);border-color:var(--line);color:var(--ink-2);box-shadow:none;}
+  .btn.primary:disabled:hover{background:var(--surface);border-color:var(--line);color:var(--ink-2);box-shadow:none;}
 
   .icon-btn{
     width:32px;height:32px;border-radius:7px;
@@ -122,6 +161,8 @@
   .icon-btn:hover{background:#f1f5f9;color:var(--ink);}
   .icon-btn.accent{border-color:#c7d7fb;background:var(--brand-weak);color:var(--brand);}
   .icon-btn.accent:hover{background:#e3edff;}
+  .icon-btn:disabled{opacity:.32;cursor:default;background:transparent;color:var(--ink-2);}
+  .icon-btn:disabled:hover{background:transparent;color:var(--ink-2);}
 
   /* 合并后的「保存」分裂按钮 */
   .split{position:relative;display:inline-flex;}
@@ -143,6 +184,10 @@
     font-size:12.5px;text-align:left;cursor:pointer;
   }
   .menu button:hover{background:#f5f8fd;color:var(--ink);}
+  .menu button.is-disabled,
+  .menu button:disabled{color:var(--ink-3);cursor:default;opacity:.55;}
+  .menu button.is-disabled:hover,
+  .menu button:disabled:hover{background:transparent;color:var(--ink-3);}
   .menu .msep{height:1px;background:var(--line-2);margin:4px 6px;}
   .menu .tip{font-size:11px;color:var(--ink-3);margin-left:auto;}
 
@@ -516,16 +561,22 @@
   }
   .seal-pop .pop-empty{padding:26px 14px;text-align:center;font-size:12px;color:var(--ink-3);}
 
-  /* ================= Toast ================= */
+  /* ================= Toast =================
+     屏幕正中央展示：提示语是"当前操作的结论"，放底部容易被阅读区内容冲淡，
+     居中后视线不用往角落找。pointer-events:none 保证不挡住任何点击。
+     z-index 高于 .mask(100)，这样弹窗打开时的提示也能看见。 */
   #toast{
-    position:fixed;left:50%;bottom:78px;transform:translateX(-50%) translateY(8px);
+    position:fixed;left:50%;top:50%;
+    transform:translate(-50%,-50%) scale(.96);
     background:rgba(15,23,42,.92);color:#fff;
-    font-size:12.5px;padding:9px 18px;border-radius:8px;
-    z-index:90;opacity:0;pointer-events:none;
-    transition:all .22s ease;box-shadow:0 8px 24px rgba(15,23,42,.25);
-    max-width:min(620px,80vw);line-height:1.5;
+    font-size:13px;padding:11px 22px;border-radius:9px;
+    z-index:110;opacity:0;pointer-events:none;
+    transition:opacity .2s ease, transform .2s cubic-bezier(.2,.8,.3,1);
+    box-shadow:0 10px 30px rgba(15,23,42,.28);
+    max-width:min(620px,80vw);line-height:1.55;
+    text-align:center;
   }
-  #toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+  #toast.show{opacity:1;transform:translate(-50%,-50%) scale(1);}
 </style>
 </head>
 <body>
@@ -569,6 +620,19 @@
         打开
       </button>
 
+      <button class="icon-btn" id="btnUndo" title="撤销 (Ctrl+Z)" disabled>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>
+        </svg>
+      </button>
+      <button class="icon-btn" id="btnRedo" title="重做 (Ctrl+Shift+Z)" disabled>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>
+        </svg>
+      </button>
+
+      <div class="divider"></div>
+
       <button class="icon-btn accent" id="btnSettings" title="签署参数设置">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3"/>
@@ -605,6 +669,23 @@
       </button>
     </div>
   </header>
+
+  <!-- ================= 已签章只读提示条（常驻，不可关闭） =================
+       文档自带签章 = 已被别人签过的成品文件。渲染照常，但禁止再落新章，
+       否则会破坏原签名（PDF 的 ByteRange 会被改写）。
+       刻意不提供关闭按钮：这是安全性提示，不是可忽略的通知。 -->
+  <div class="signed-bar" id="signedBar">
+    <span class="sb-ico">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 9v4M12 17h.01"/>
+        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+      </svg>
+    </span>
+    <span>
+      该文档<b>已带有签章</b>，属于已签署的成品文件。<span class="sb-tag" id="signedBarTag">只读</span>
+      <span class="sb-tail">为避免破坏原签名，已禁用签章、保存、设置、撤销与重做；文档浏览、签章查看与属性查看仍可用。</span>
+    </span>
+  </div>
 
   <!-- ================= 全屏阅读区 ================= -->
   <main class="viewer" id="viewer">
@@ -1025,6 +1106,8 @@
 
   var btnOpen = document.getElementById('btnOpen');
   var btnSettings = document.getElementById('btnSettings');
+  var btnUndo = document.getElementById('btnUndo');
+  var btnRedo = document.getElementById('btnRedo');
   var btnSave = document.getElementById('btnSave');
   var btnSaveMenu = document.getElementById('btnSaveMenu');
   var saveMenu = document.getElementById('saveMenu');
@@ -1058,6 +1141,9 @@
 
   var toastEl = document.getElementById('toast');
 
+  var signedBar = document.getElementById('signedBar');
+  var signedBarTag = document.getElementById('signedBarTag');
+
   // ============================================================
   // 状态
   // ============================================================
@@ -1073,6 +1159,7 @@
     pageSize: [],              // [{w,h}] 页面逻辑尺寸（PDF 点）
     screenBase: 0,             // #screen 顶部在滚动内容中的绝对位置
     pendingRestore: false,     // 渲染完成是否需要恢复滚动位置
+    builtinSeals: 0,           // 文档**自带**的签章数（>0 表示已签成品，进入只读态）
     cfg: { format: 'pdf', algorithm: 'sm2', mode: 'cloud', sm2Seal: false },
     ready: false
   };
@@ -1261,15 +1348,34 @@
 
   function syncDocUI() {
     var open = hasDoc();
-    btnSave.disabled = !open;
-    btnSaveMenu.disabled = !open;
-    btnSign.disabled = !open;
+    var ro = isSignedReadonly();
+    // 已签成品是只读的：保存 / 设置 / 撤销 / 重做 / 签章 全部禁用。
+    // 撤销重做没有意义（没有本次会话的章可撤），保存会把未改动的原文件重新落盘，
+    // 设置改的是签署参数，对已签文件同样无意义。
+    btnSave.disabled = !open || ro;
+    btnSaveMenu.disabled = !open || ro;
+    btnSettings.disabled = !open || ro;
+    btnSettings.title = ro ? '已签文档为只读模式，不可修改签署参数' : '签署参数设置';
+    // 已签成品（自带签章）→ 禁止落新章。这是硬性业务约束，不只是 UI 暗示。
+    btnSign.disabled = !open || ro;
+    btnSign.title = ro ? '该文档已签章，不可再次签章' : '落章到当前选中位置';
     railFind.disabled = !open;
     dockZoomIn.disabled = !open;
     dockZoomOut.disabled = !open;
     dockFitWidth.disabled = !open;
     btnSealList.disabled = !open;
     railSeal.disabled = !open;
+
+    if (ro) {
+      // 撤销/重做统一由只读态压制；非只读态交回 syncHistoryUI 按栈深度决定
+      btnUndo.disabled = true;
+      btnRedo.disabled = true;
+      btnUndo.title = '只读模式下不可撤销';
+      btnRedo.title = '只读模式下不可重做';
+    } else {
+      btnUndo.title = '撤销 (Ctrl+Z)';
+      btnRedo.title = '重做 (Ctrl+Shift+Z)';
+    }
 
     if (open) {
       docName.textContent = S.fileName || '未命名文档';
@@ -1283,6 +1389,7 @@
       // 引擎没就绪时先让 spinner 独占舞台，就绪后才提示"拖文档进来"
       emptyState.classList.toggle('hide', !S.ready);
     }
+    syncSignedUI();
     syncPageUI();
     syncSealUI();
   }
@@ -1295,6 +1402,55 @@
     railSealDot.classList.toggle('zero', n === 0);
     railSeal.title = '已签章 ' + n + ' 枚';
     if (n === 0) closeSealPop();
+  }
+
+  // ============================================================
+  // 已签成品只读态
+  // ------------------------------------------------------------
+  // 判定依据只有一个：引擎加载时解析出的 builtin_seal_count。
+  // 它统计的是「文件里原本就有的签章」，不含本次会话新落的章 ——
+  // 所以用户自己在空白文档上盖一章，不会把自己锁进只读态。
+  // ============================================================
+  function isSignedReadonly() {
+    return S.builtinSeals > 0;
+  }
+
+  // 进入只读态：n 为文档自带的签章数量
+  function enterReadonlySignedMode(n) {
+    S.builtinSeals = Math.max(1, n | 0);
+    syncDocUI();          // 内含 syncSignedUI：警告条 + 禁用签章按钮 + 禁用嵌入签名
+    toast('该文档已有 ' + S.builtinSeals + ' 枚签章，已进入只读模式');
+  }
+
+  // 退出只读态（换文档 / 关闭文档时调用）
+  function exitReadonlySignedMode() {
+    S.builtinSeals = 0;
+    syncSignedUI();
+  }
+
+  // 警告条与文档 chip 标记
+  function syncSignedUI() {
+    var ro = isSignedReadonly();
+    signedBar.classList.toggle('show', ro);
+    if (ro) {
+      signedBarTag.textContent = S.builtinSeals + ' 枚签章';
+    }
+    docName.classList.toggle('is-signed', ro);
+    if (ro && S.fileName) {
+      docName.title = S.fileName + '（已签章，只读）';
+    }
+    // 菜单项在这里统一跟随只读态，避免「禁用后忘记恢复」
+    setEmbedSignatureMenu(!ro);
+  }
+
+  // 「仅嵌入签名」不下载、不回写原文件，对已签文档同样会破坏原签名，随只读态一并禁用。
+  // 由 syncSignedUI 统一驱动（而非一次性 disable），否则换回未签文档会永久卡在禁用态。
+  function setEmbedSignatureMenu(enabled) {
+    var btn = saveMenu.querySelector('[data-act="embed"]');
+    if (!btn) return;
+    btn.disabled = !enabled;
+    btn.classList.toggle('is-disabled', !enabled);
+    btn.title = enabled ? '把签名写入当前文档，不触发下载' : '已签文档禁止再次嵌入签名';
   }
 
   // ============================================================
@@ -1367,7 +1523,123 @@
     syncSealUI();
     renderSealList();
     renderOverlay();
+    syncHistoryUI();   // 签章集合变了 → 撤销/重做可用性随之变化
   }
+
+  // ============================================================
+  // 撤销 / 重做
+  // ------------------------------------------------------------
+  // 引擎的 undo/redo 只维护「印章增删」的命令栈（SealOp::Add / Delete）。
+  // 前端需要做三件引擎不会自动做的事：
+  //   1. 撤销/重做后重新拉取签章列表（引擎重绘 canvas，但不会同步 JS 侧的 S.seals）
+  //   2. 根据 can_undo/can_redo 更新按钮禁用态
+  //   3. 明确提示用户撤销掉的是什么（不自动跳页，避免打断当前阅读位置）
+  // ============================================================
+
+  // 查询引擎历史栈状态并刷新按钮（无文档时一律禁用）
+  async function syncHistoryUI() {
+    if (!isReady() || !hasDoc()) {
+      btnUndo.disabled = true;
+      btnRedo.disabled = true;
+      return;
+    }
+    // 只读态下撤销/重做一律禁用 —— refreshSeals() 末尾会调到这里，
+    // 若不拦截就会把 syncDocUI 的禁用态覆盖回「按栈深度决定」。
+    if (isSignedReadonly()) {
+      btnUndo.disabled = true;
+      btnRedo.disabled = true;
+      return;
+    }
+    try {
+      var p = plugin();
+      var u = await p.CanUndo();
+      var r = await p.CanRedo();
+      btnUndo.disabled = !u;
+      btnRedo.disabled = !r;
+    } catch (e) {
+      btnUndo.disabled = true;
+      btnRedo.disabled = true;
+    }
+  }
+
+  // 落章前记一份快照，撤销后据此告知用户「撤掉的是哪一页的哪个章」
+  function snapshotSeals() {
+    return S.seals.map(function (s) {
+      return { id: s.id, page: s.page, title: s.title };
+    });
+  }
+
+  function describeSeal(page, title) {
+    return '第 ' + (page + 1) + ' 页的「' + (title || '签章') + '」';
+  }
+
+  async function doUndo() {
+    if (btnUndo.disabled) return;
+    if (isSignedReadonly()) { toast('只读模式下不可撤销'); return; }
+    var before = snapshotSeals();
+    var p = plugin();
+    var ok = false;
+    try {
+      ok = (await p.Undo()) === '1';
+    } catch (e) {
+      toast('撤销失败：' + (e && e.message ? e.message : '引擎异常'));
+      return;
+    }
+    if (!ok) { syncHistoryUI(); return; }
+
+    await refreshSeals();
+
+    // 对比前后差集：撤销「添加」→ 少了一个；撤销「删除」→ 多了一个
+    var afterIds = {};
+    S.seals.forEach(function (s) { afterIds[s.id] = true; });
+    var removed = before.filter(function (s) { return !afterIds[s.id]; });
+
+    if (removed.length === 1) {
+      toast('已撤销：' + describeSeal(removed[0].page, removed[0].title));
+    } else if (removed.length === 0) {
+      // 撤销的是「删除印章」，章回来了 —— 找新增的那个
+      var beforeIds = {};
+      before.forEach(function (s) { beforeIds[s.id] = true; });
+      var added = S.seals.filter(function (s) { return !beforeIds[s.id]; });
+      toast(added.length === 1
+        ? '已撤销：' + describeSeal(added[0].page, added[0].title) + ' 已恢复'
+        : '已撤销上一步操作');
+    } else {
+      toast('已撤销上一步操作');
+    }
+  }
+
+  async function doRedo() {
+    if (btnRedo.disabled) return;
+    if (isSignedReadonly()) { toast('只读模式下不可重做'); return; }
+    var before = snapshotSeals();
+    var p = plugin();
+    var ok = false;
+    try {
+      ok = (await p.Redo()) === '1';
+    } catch (e) {
+      toast('重做失败：' + (e && e.message ? e.message : '引擎异常'));
+      return;
+    }
+    if (!ok) { syncHistoryUI(); return; }
+
+    await refreshSeals();
+
+    var beforeIds = {};
+    before.forEach(function (s) { beforeIds[s.id] = true; });
+    var added = S.seals.filter(function (s) { return !beforeIds[s.id]; });
+    if (added.length === 1) {
+      toast('已重做：' + describeSeal(added[0].page, added[0].title));
+    } else {
+      toast('已重做上一步操作');
+    }
+  }
+
+  // 引擎侧删除印章（右键菜单「删除印章」）后由 Rust 回调，
+  // 让 JS 重新拉取列表 —— 引擎重绘不会自动同步 S.seals。
+  window.__wasm_on_seals_changed = function () {
+    refreshSeals();
+  };
 
   // ============================================================
   // 覆盖层：页内「N 枚章」角标 + 印章脉冲环
@@ -1579,12 +1851,15 @@
       S.pageSize = [];
       S.seals = [];
       S.currentPage = 0;
+      S.builtinSeals = 0;      // 新文档先无条件清空只读态，避免上一份的状态残留
+      syncSignedUI();
 
       // 先关掉旧文档：SetPageMode 若触发 refresh_render，is_opened=false 会让它
       // 直接提前返回，避免"为了配置变更把上一份文档整篇重画一遍"。
       if (S.totalPages > 0) {
         try { await p.CloseDoc(0); } catch (e) { /* ignore */ }
         S.totalPages = 0;
+        exitReadonlySignedMode();   // 旧文档已关，只读态一并退出
         syncDocUI();
       }
 
@@ -1621,6 +1896,17 @@
 
       await refreshSeals();
 
+      // 判定是否为「已签成品」：引擎在 load_file 时解析出文件自带签章数，
+      // 与本次会话新落的章完全区分开。
+      var builtinN = 0;
+      try {
+        if (typeof p.GetBuiltinSealCount === 'function') {
+          builtinN = (await p.GetBuiltinSealCount()) | 0;
+        }
+      } catch (e) {
+        console.warn('[signed] 读取自带签章数失败:', e && e.message);
+      }
+
       // 排序后重排一次版面：首次打开时 autoFit 会改变缩放，canvas 尺寸随之变化
       measureGeometry();
       renderOverlay();
@@ -1629,7 +1915,13 @@
       syncDocUI();
       requestLazyRender();
 
-      toast('已打开 ' + file.name + '（' + pages + ' 页）');
+      if (builtinN > 0) {
+        // 只读态：警告条常驻 + 禁止落章。toast 由 enterReadonlySignedMode 统一给
+        enterReadonlySignedMode(builtinN);
+        console.log('[signed] 检测到文档自带 ' + builtinN + ' 枚签章，进入只读模式');
+      } else {
+        toast('已打开 ' + file.name + '（' + pages + ' 页）');
+      }
     } catch (err) {
       console.error('[open] 加载失败:', err);
       toast('文件加载失败：' + (err && err.message ? err.message : err));
@@ -1699,6 +1991,7 @@
 
   async function saveAs(fmt) {
     if (!hasDoc()) { toast('请先打开文档'); return; }
+    if (isSignedReadonly()) { toast('只读模式下不可保存'); return; }
     var p = plugin();
 
     // TODO(rust): OFD 导出未实现 —— DocumentEngine::save_to 恒返回 "1" 且不产出文件，
@@ -1728,6 +2021,7 @@
 
   async function embedOnly() {
     if (!hasDoc()) { toast('请先打开文档'); return; }
+    if (isSignedReadonly()) { toast('只读模式下不可嵌入签名'); return; }
     var p = plugin();
     toast('正在嵌入数字签名…');
     try {
@@ -1754,6 +2048,11 @@
 
   function openSealModal() {
     if (!hasDoc()) { toast('请先打开文档'); return; }
+    // 双保险：按钮已 disabled，但控制台可绕过，这里再兜一层
+    if (isSignedReadonly()) {
+      toast('该文档已签章，不可再次签章');
+      return;
+    }
     pendingSealB64 = '';
     pendingSealDataUrl = '';
     document.getElementById('sealImageFile').value = '';
@@ -1810,6 +2109,7 @@
   }
 
   async function confirmSeal() {
+    if (isSignedReadonly()) { toast('该文档已签章，不可再次签章'); return; }
     var sealName = document.getElementById('inputSealName').value || '电子印章';
     var signerName = document.getElementById('inputSignerName').value || '测试用户';
 
@@ -1873,7 +2173,11 @@
       var cPages = page + ',' + pointX + ',5,5,' + pointY;
       var ret = await p.AddSeal(cPages, '', 'AUTO_ADD_SEAL_FROM_PATH');
 
-      if (ret !== 0 && ret !== -1) {
+      if (ret === -2) {
+        // 引擎侧硬守卫：文档自带签章，拒绝落章。前端状态可能因换文档没同步，这里顺手纠正
+        if (!isSignedReadonly()) { enterReadonlySignedMode(1); }
+        toast('该文档已签章，不可再次签章');
+      } else if (ret !== 0 && ret !== -1) {
         await refreshSeals();
         toast('落章成功，点击"保存"完成签署');
       } else {
@@ -2056,9 +2360,13 @@
     saveMenu.addEventListener('click', function (e) {
       var b = e.target.closest('button[data-act]');
       if (!b) return;
+      if (b.disabled || b.classList.contains('is-disabled')) return;
       saveMenu.classList.remove('open');
       var act = b.getAttribute('data-act');
-      if (act === 'embed') embedOnly();
+      if (act === 'embed') {
+        if (isSignedReadonly()) { toast('该文档已签章，禁止再次嵌入签名'); return; }
+        embedOnly();
+      }
       else saveAs(act);
     });
     document.addEventListener('click', function (e) {
@@ -2076,8 +2384,15 @@
 
     document.getElementById('pickCancel').addEventListener('click', cancelPick);
 
+    // ---- 撤销 / 重做 ----
+    btnUndo.addEventListener('click', doUndo);
+    btnRedo.addEventListener('click', doRedo);
+
     // ---- 设置 ----
-    btnSettings.addEventListener('click', function () { writeSettingsUI(); openMask(settingsMask); });
+    btnSettings.addEventListener('click', function () {
+      if (isSignedReadonly()) { toast('只读模式下不可修改签署参数'); return; }
+      writeSettingsUI(); openMask(settingsMask);
+    });
     document.getElementById('settingsClose').addEventListener('click', function () { closeMask(settingsMask); });
     document.getElementById('settingsCancel').addEventListener('click', function () { closeMask(settingsMask); });
     document.getElementById('settingsApply').addEventListener('click', function () {
@@ -2209,10 +2524,28 @@
         e.preventDefault(); openFile(); return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault(); if (hasDoc()) saveAs('pdf'); return;
+        e.preventDefault();
+        if (hasDoc()) {
+          if (isSignedReadonly()) toast('只读模式下不可保存');
+          else saveAs('pdf');
+        }
+        return;
       }
       if (S.selecting) return;
+      // 输入框内不劫持 Ctrl+Z / Ctrl+Y —— 用户需要原生文本撤销
       if (e.target && /input|textarea/i.test(e.target.tagName)) return;
+      if (e.target && e.target.isContentEditable) return;
+
+      // 撤销 / 重做
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) doRedo(); else doUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault(); doRedo(); return;
+      }
+
       if (e.key === 'PageDown' || (e.key === 'ArrowDown' && e.altKey)) {
         e.preventDefault(); step(1);
       } else if (e.key === 'PageUp' || (e.key === 'ArrowUp' && e.altKey)) {
@@ -2276,7 +2609,14 @@
     renderOverlay: renderOverlay,
     applyZoomPct: applyZoomPct,
     fitPage: fitPage,
-    fitWidth: fitWidth
+    fitWidth: fitWidth,
+    doUndo: doUndo,
+    doRedo: doRedo,
+    syncHistoryUI: syncHistoryUI,
+    isSignedReadonly: isSignedReadonly,
+    enterReadonlySignedMode: enterReadonlySignedMode,
+    exitReadonlySignedMode: exitReadonlySignedMode,
+    openSealModal: openSealModal
   };
 })();
 </script>

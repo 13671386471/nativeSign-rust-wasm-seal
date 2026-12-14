@@ -240,6 +240,16 @@ function createOFDPlugin(wasmModule) {
     return mod.delete_note(noteId);
   }
 
+  // 按印章 id 删除（右键菜单「删除印章」用过，下标会错位时更可靠）
+  async function DeleteSealById(id) {
+    return mod.delete_seal_by_id(id);
+  }
+
+  // 文档自带的签章数量（>0 表示已签文件，只读）
+  function GetBuiltinSealCount() {
+    return mod.get_builtin_seal_count();
+  }
+
   // ============================================================
   // 印章操作
   // ============================================================
@@ -519,6 +529,8 @@ function createOFDPlugin(wasmModule) {
     ListTrustAnchors,
     GetNextNote,
     DeleteNote,
+    DeleteSealById,
+    GetBuiltinSealCount,
 
     // 印章
     GetCreateSeal,
