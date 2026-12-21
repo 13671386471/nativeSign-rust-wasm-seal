@@ -223,6 +223,20 @@
     position:relative;z-index:1;
     background:#fff;
   }
+  /* 多页模式：伪元素那张"一整张纸"必须消失（否则会把页间缝隙涂白），
+     改由每页 canvas 自带独立阴影 —— 这样页间间隙才能露出 viewer 的灰底，
+     视觉上才是"一页一页"。 */
+  #screen.pages-multi::before{display:none;}
+  #screen.pages-multi > canvas{
+    box-shadow:0 1px 3px rgba(15,23,42,.10), 0 4px 14px rgba(15,23,42,.07);
+    border-radius:2px;
+  }
+  /* 页间距：Rust 侧 PAGE_GAP 内联写在每页 style 上，这里用 !important 统一放大。
+     :not(:last-child) 保证末页仍是 margin-bottom:0，不会多出一段空白。
+     （与 src/render.rs 的 PAGE_GAP=16 保持一致，改一处时记得同步另一处） */
+  #screen.pages-multi > canvas:not(:last-child){
+    margin-bottom:16px !important;
+  }
 
   /* 页内角标 / 印章脉冲环 覆盖层 */
   .seal-overlay{
@@ -1240,19 +1254,31 @@
   }
 
   // 把 canvas 的包围盒喂给 #screen::before，形成"一整张白纸"
+  // ------------------------------------------------------------
+  // ⚠️ 多页文档不能走这条路：伪元素只能画**一个**矩形，取所有页的并集包围盒
+  //    会把页与页之间的间隙整片涂白（68 页实测：白纸高 57724px，盖掉 67 条 8px 缝隙）。
+  //    所以：
+  //      单页 → 用伪元素画一张纸（保留原有整体阴影观感）
+  //      多页 → 隐藏伪元素，改由每页 canvas 自带阴影，缝隙就能露出 viewer 的灰底
   function updatePaper() {
     var g = S.pageGeom;
-    var l = Infinity, t = Infinity, r = -Infinity, b = -Infinity, found = false;
+    var l = Infinity, t = Infinity, r = -Infinity, b = -Infinity, found = false, count = 0;
     for (var i = 0; i < g.length; i++) {
       var p = g[i];
       if (!p || !p.w || !p.h) continue;
       found = true;
+      count++;
       if (p.left < l) l = p.left;
       if (p.top < t) t = p.top;
       if (p.left + p.w > r) r = p.left + p.w;
       if (p.top + p.h > b) b = p.top + p.h;
     }
-    if (!found) {
+
+    // 多页：伪元素退场，逐页阴影接管
+    var multi = count > 1;
+    screen.classList.toggle('pages-multi', multi);
+
+    if (!found || multi) {
       screen.style.setProperty('--paper-w', '0px');
       screen.style.setProperty('--paper-h', '0px');
       return;

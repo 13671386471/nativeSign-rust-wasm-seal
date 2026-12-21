@@ -92,7 +92,10 @@ pub(crate) fn find_pdf_text_hits(raw: &[u8], query: &str) -> Vec<(u32, Vec<(f64,
 // 渲染引擎配置
 // ============================================================
 
-const PAGE_GAP: i32 = 8; // 页面之间的间距(px)
+/// 页面之间的间距(px)。多页文档靠这条缝隙区分"一页一页"，
+/// 8px 在 100% 缩放下几乎不可见（且旧版被 #screen::before 的白纸盖住），
+/// 调整为 16px 让分页边界清晰可辨。
+const PAGE_GAP: i32 = 16;
 
 #[derive(Debug, Clone)]
 pub struct RenderConfig {

@@ -161,3 +161,38 @@ crypto.rs 中 SM2/SM3/SM4 已从假实现替换为 libsm crate 真实现:
   （本轮「仅嵌入签名」菜单项就踩了这个）
 - 测试样本生成器 `scripts/make_signed_samples.py`；验证 `test/verify-signed-readonly.mjs` 38/38
 
+## 多页文档页间距 (2026-12-21, 已修复)
+**根因**: `#screen::before` 取所有页的并集包围盒画"一整张白纸"，把页间缝隙全部涂白
+（68 页实测白纸高 57724px）。间隙其实一直存在（margin-bottom 生效），只是被盖住。
+**修复**: 多页时给 `#screen` 加 `pages-multi` 类 → 伪元素 `display:none` + 每页 canvas
+独立 `box-shadow` + `margin-bottom:16px !important`；单页保持原来的"一整张纸"观感。
+`PAGE_GAP` 8 → 16（`src/render.rs`），CSS 侧同步用 !important 覆盖内联值。
+
+### ⚠️ 方法论教训
+**只断言几何抓不到这类 bug** —— offsetTop/offsetHeight/margin-bottom 从始至终都正确。
+必须断言**缝隙处的实际渲染像素颜色**（灰底 236,239,244 vs 白 255,255,255）。
+定位缝隙用 `getBoundingClientRect()`（`r0.bottom` → `r1.top`），
+**不要用 `offsetTop + scrollTop`** —— 长文档里会被布局重排扰动（实测偏 97px）。
+
+## 构建工具链（2026-12-21 晚更正）
+**`wasm-pack` 可用**，路径 `C:/Program Files/nodejs/wasm-pack`，版本 **0.15.0**。
+```bash
+wasm-pack build --target web --out-dir pkg --out-name dianju_wasm_seal
+```
+- 全量首编约 **7 分钟**；增量（改 1~2 个 rs）约 **1~1.5 分钟**
+- 走 crates.io 的 `wasm-bindgen-cli`，不需要原生编译、不需要手写 wasm-bindgen 命令
+- 旧记录「wasm-pack 已不在本机 / 只能 cargo check」**已失效**，Rust 改动可正常重建并浏览器验证
+
+**Node 路径**：`.../binaries/node/versions/22.23.4-6/node`（旧的 22.22.2 已失效）。
+**Python**：`.../binaries/python/versions/3.13.12/python.exe`，可用 `-m http.server 8123 --bind 127.0.0.1`
+起测试静态服务器（测试脚本默认打 `http://127.0.0.1:8123/index.html`）。
+
+## 自带签章文档禁删章 (2026-12-21, 已完成)
+`builtin_seal_count > 0` → 右键菜单不生成「删除印章」；引擎侧 `delete_note` /
+`delete_seal_by_id` / `undo` 三道校验同时拒绝。判据用文档级即可（`PlacedSeal` 无逐章标志，
+且 `builtin_seal_count>0` 时 `add_seal` 返回 -2，本次会话造不出新章）。
+**菜单高度必须按项数动态算**：单项实测 **40px**、分隔线 1px（两项 81、三项 121~122），
+硬编码会害贴底钳制偏移。验证脚本 `test/verify-seal-menu-readonly.mjs` 23/23。
+
+
+

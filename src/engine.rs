@@ -1106,6 +1106,12 @@ impl DocumentEngine {
 
     /// 删除指定注释（印章）—— 参数为**数组下标**（兼容 OFD_Plugin 契约）
     pub fn delete_note(&mut self, note_id: &str) -> Result<i32, String> {
+        // 防绕过守卫：自带签章的文档不允许删章。
+        // 前端已隐藏菜单项，但 delete_note 是 wasm 导出函数，控制台可直接调，
+        // 所以必须在引擎侧再拦一道（与 add_seal 拒落章同理）。
+        if self.state.builtin_seal_count > 0 {
+            return Err("文档自带签章，不允许删除".to_string());
+        }
         if let Ok(idx) = note_id.parse::<usize>() {
             if idx < self.state.seals.len() {
                 let removed = self.state.seals.remove(idx);
@@ -1127,6 +1133,10 @@ impl DocumentEngine {
     /// 只做“添加”时二者恰好一致，但经过删除/撤销后数组下标会与 id 错位，
     /// 直接透传会删错印章。这里按 id 查真实下标后再删。
     pub fn delete_seal_by_id(&mut self, id: i64) -> Result<i32, String> {
+        // 防绕过守卫：自带签章的文档不允许删章（同 delete_note）。
+        if self.state.builtin_seal_count > 0 {
+            return Err("文档自带签章，不允许删除".to_string());
+        }
         let idx = self
             .state
             .seals
@@ -1168,6 +1178,13 @@ impl DocumentEngine {
     ///
     /// 返回 true 表示成功撤销 (此时应触发重绘)
     pub fn undo(&mut self) -> bool {
+        // 防绕过守卫：自带签章的文档不允许通过撤销改动印章集合。
+        // 正常流程走不到这里 —— load_file 会重建 DocState 清空撤销栈，且前端
+        // doUndo 已用 isSignedReadonly() 拦截。但 undo 是 wasm 导出函数，
+        // 控制台可直接调，这里兜一道，与 delete_* 的两道校验保持一致。
+        if self.state.builtin_seal_count > 0 {
+            return false;
+        }
         if let Some(op) = self.state.undo_stack.pop() {
             match op {
                 SealOp::Add(i, seal) => {

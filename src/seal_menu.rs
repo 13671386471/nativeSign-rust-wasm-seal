@@ -129,11 +129,42 @@ pub fn show(seal_json: &str, client_x: f64, client_y: f64) -> Result<(), JsValue
         .ok()
         .and_then(|v| v.get("id").and_then(|i| i.as_i64()));
 
+    // 文档**自带**签章时不给「删除印章」入口。
+    //
+    // 自带章是原文件里已有的签署结果，不是本次会话落的临时章；删掉它只会让界面
+    // 状态与文件实际内容不一致（原文件的 PKCS#7 签名依然在，动不了）。因此这里
+    // 直接不生成该项。
+    //
+    // 判据用文档级 `builtin_seal_count` 而非逐章标志：`PlacedSeal` 没有「是否自带」
+    // 字段，但 builtin_seal_count > 0 时 `add_seal`（lib.rs）会拒绝落章，本次会话
+    // 根本造不出新章 —— 此刻文档里的每一枚章必然都是自带的，一刀切语义上是准的。
+    //
+    // 注意：删除项的事件绑定用的是 `if let Some(btn) = ...`，元素不存在时静默跳过，
+    // 所以「不生成」不会引出额外错误路径。
+    let deletable = crate::with_engine(|e| e.doc.state.builtin_seal_count == 0);
+
     let (vw, vh) = viewport();
     let menu_w = 120.0;
-    let menu_h = 118.0;
+    // 菜单高度按实际项数算，用于贴边钳制。若固定写三项的高度，只留两项时
+    // 菜单会在靠近屏幕底部时被多推上去一整项，明显偏离鼠标。
+    // 单项 = padding 10*2 + 14px 字号行高约 20 = 40（实测两项 81、三项 121），
+    // 分隔线 1px。这里必须与真实渲染尺寸对齐，否则贴底钳制会偏几个像素。
+    let item_h = 40.0;
+    let menu_h = if deletable {
+        item_h * 3.0 + 2.0
+    } else {
+        item_h * 2.0 + 1.0
+    };
     let left = client_x.min(vw - menu_w - 8.0).max(8.0);
     let top = client_y.min(vh - menu_h - 8.0).max(8.0);
+
+    // 删除项连同其上方分隔线一起按需拼入。
+    let delete_row = if deletable {
+        r#"<div style="height:1px;background:#f0f0f0;"></div>
+  <div id="__seal_menu_delete" style="padding:10px 18px;cursor:pointer;color:#d93026;">删除印章</div>"#
+    } else {
+        ""
+    };
 
     let body = d.body().ok_or_else(|| JsValue::from_str("无 body"))?;
     let root = d.create_element("div")?;
@@ -144,12 +175,12 @@ pub fn show(seal_json: &str, client_x: f64, client_y: f64) -> Result<(), JsValue
   <div id="__seal_menu_verify" style="padding:10px 18px;cursor:pointer;">验证</div>
   <div style="height:1px;background:#f0f0f0;"></div>
   <div id="__seal_menu_prop" style="padding:10px 18px;cursor:pointer;">属性</div>
-  <div style="height:1px;background:#f0f0f0;"></div>
-  <div id="__seal_menu_delete" style="padding:10px 18px;cursor:pointer;color:#d93026;">删除印章</div>
+  {delete_row}
 </div>"#,
         left = left,
         top = top,
-        font = FONT
+        font = FONT,
+        delete_row = delete_row
     ));
     body.append_child(&root)?;
     let root_el: Element = root.clone();
