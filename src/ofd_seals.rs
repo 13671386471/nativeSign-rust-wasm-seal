@@ -77,9 +77,17 @@ pub fn parse_builtin_seals(data: &[u8]) -> Vec<PlacedSeal> {
         }
     }
 
+    // 1b) 页 ID → 0-based 索引 的映射
+    //
+    // `Sign_N.xml` 的 `<PageRef PageRef="...">` 填的是**页 ID**（OFD 规范里通常从 1 开始），
+    // 而 `PlacedSeal.page_index` 是**0-based 数组下标**。直接把 ID 当索引用，
+    // 会出现「第 1 页的章画到第 2 页」这类错位。
+    // 按 Document.xml 里 <Page ID> 的出现顺序建立映射，找不到就退回 0。
+    let page_id_order = read_page_id_order(&mut archive, &doc_root);
+
     let mut seals: Vec<PlacedSeal> = Vec::new();
     for (idx, path) in sign_files.iter().enumerate() {
-        match parse_one_sign(&mut archive, path) {
+        match parse_one_sign(&mut archive, path, &page_id_order, doc_root.as_str()) {
             Some(mut s) => {
                 s.id = idx;
                 seals.push(s);
@@ -207,6 +215,8 @@ fn collect_sign_ids(
 fn parse_one_sign(
     archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
     path: &str,
+    page_id_order: &[u32],
+    doc_root: &str,
 ) -> Option<PlacedSeal> {
     let xml = read_zip_str(archive, path)?;
     let mut r = Reader::from_str(&xml);
@@ -224,7 +234,12 @@ fn parse_one_sign(
 
     loop {
         match r.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
+            // ⚠️ `<ofd:Boundary x=".." y=".." w=".." h=".."/>` 是**自闭合空元素**，
+            // quick_xml 报的是 `Event::Empty` 而不是 `Event::Start`。
+            // 原实现只匹配 Start，导致 Boundary / PageRef 永远读不到 →
+            // 重开已签文档时 x/y/w/h 全为 0（章堆在左上角）。
+            // 这里两种事件都处理。
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let tag = local_name(e.name().as_ref());
                 match tag.as_str() {
                     "PageRef" => {
@@ -281,12 +296,22 @@ fn parse_one_sign(
     const MM_TO_PT: f64 = 2.834_645_669_291_338;
     let (x_pt, y_pt, w_pt, h_pt) = (x_mm * MM_TO_PT, y_mm * MM_TO_PT, w_mm * MM_TO_PT, h_mm * MM_TO_PT);
 
-    // 印章图片：Seal.esl 里若内嵌了 <ofd:SealImage>，取出 base64 供前端显示缩略图
+    // PageRef 是**页 ID**，要换算成 0-based 索引。找不到就退回 0（而不是把 ID 当索引用）。
+    let raw_page_ref = page_ref.unwrap_or(0);
+    let page_index = page_id_order
+        .iter()
+        .position(|id| *id == raw_page_ref)
+        .unwrap_or(0) as u32;
+
+    // 印章图片：Seal.esl 里若内嵌了图片，取出 base64 供前端显示缩略图
+    //
+    // BaseLoc 有两种写法，都要处理：
+    //   · 相对本文件："Seal.esl"        → 拼 {Sign_N 目录}/Seal.esl
+    //   · 包内绝对：  "Doc_0/Signs/Sign_0/Seal.esl" → 直接用
     let seal_image = if seal_base.is_empty() {
         String::new()
     } else {
-        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        let esl_path = format!("{}/{}", dir, seal_base.trim_start_matches("./"));
+        let esl_path = resolve_seal_base_loc(path, &seal_base, doc_root);
         read_seal_image_base64(archive, &esl_path)
     };
 
@@ -303,7 +328,7 @@ fn parse_one_sign(
 
     Some(PlacedSeal {
         id: 0,
-        page_index: page_ref.unwrap_or(0),
+        page_index,
         x: x_pt,
         y: y_pt,
         width: w_pt,
@@ -316,6 +341,78 @@ fn parse_one_sign(
     })
 }
 
+
+/// 从 Document.xml 读出 `<Page ID>` 的出现顺序，返回 ID 列表。
+///
+/// 该列表的**下标**就是页在文档中的 0-based 索引，值是对外的 PageID。
+fn read_page_id_order(
+    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    doc_root: &str,
+) -> Vec<u32> {
+    let path = format!("{}/Document.xml", doc_root);
+    let xml = match read_zip_str(archive, &path) {
+        Some(x) => x,
+        None => return Vec::new(),
+    };
+
+    let mut r = Reader::from_str(&xml);
+    r.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut ids: Vec<u32> = Vec::new();
+    let mut in_pages = false;
+
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let tag = local_name(e.name().as_ref());
+                match tag.as_str() {
+                    "Pages" => in_pages = true,
+                    // 只要在 <Pages> 里的 <Page> 才计入（避免误吃别处的 Page 元素）
+                    "Page" if in_pages => {
+                        if let Some(v) = attr(e, &r, "ID").and_then(|s| s.trim().parse::<u32>().ok()) {
+                            ids.push(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if local_name(e.name().as_ref()) == "Pages" {
+                    in_pages = false;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    ids
+}
+
+/// 把 `SealObj@BaseLoc` 解析成 ZIP 内真实条目路径
+///
+/// 三种写法（GB/T 33190-2016 允许前两种）：
+/// - `Seal.esl`                         相对 Sign_N.xml 所在目录
+/// - `./Seal.esl`                       同上，带 ./ 前缀
+/// - `Doc_0/Signs/Sign_0/Seal.esl`      包内绝对（以 doc_root 开头）
+fn resolve_seal_base_loc(sign_xml_path: &str, base_loc: &str, doc_root: &str) -> String {
+    let loc = base_loc.trim();
+    let loc = loc.strip_prefix("./").unwrap_or(loc);
+
+    // 以 doc_root 开头 → 视为包内绝对路径
+    if !doc_root.is_empty() && (loc == doc_root || loc.starts_with(&format!("{}/", doc_root))) {
+        return loc.to_string();
+    }
+
+    // 否则相对本文件目录
+    let dir = sign_xml_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if dir.is_empty() {
+        loc.to_string()
+    } else {
+        format!("{}/{}", dir, loc)
+    }
+}
 
 /// 构造 SealInfo（字段多为 Option，不能用 `..Default::default()`）
 fn build_seal_info(
@@ -356,23 +453,77 @@ fn read_seal_image_base64(
     archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
     esl_path: &str,
 ) -> String {
-    let xml = match read_zip_str(archive, esl_path) {
-        Some(x) => x,
+    let bytes = match read_zip_bytes(archive, esl_path) {
+        Some(b) => b,
         None => return String::new(),
     };
-    // <ofd:SealImage>iVBORw0...</ofd:SealImage>
-    if let Some(s) = xml.find("SealImage") {
-        let rest = &xml[s..];
-        if let (Some(gt), Some(end)) = (rest.find('>'), rest.find("</")) {
-            if end > gt {
-                let b64 = rest[gt + 1..end].trim();
-                if !b64.is_empty() {
-                    return b64.to_string();
+
+    // ⚠️ Seal.esl 有两种实际形态，必须都支持：
+    // 1. **XML 形态**：`<ofd:SealImage>iVBORw0...</ofd:SealImage>`（base64 内嵌）
+    // 2. **二进制形态**：DER 编码的 SES_Seal 里直接嵌**裸 PNG 字节**
+    //    （本引擎 embed_seals_to_ofd 写出的就是这种，`\x89PNG` 能在其中搜到）
+    // 原实现只认第 1 种，遇到第 2 种返回空串 → 重开已签文档时缩略图空白。
+    if let Ok(xml) = std::str::from_utf8(&bytes) {
+        if let Some(s) = xml.find("SealImage") {
+            let rest = &xml[s..];
+            if let (Some(gt), Some(end)) = (rest.find('>'), rest.find("</")) {
+                if end > gt {
+                    let b64 = rest[gt + 1..end].trim();
+                    if !b64.is_empty() {
+                        return b64.to_string();
+                    }
                 }
             }
         }
     }
+
+    // 形态 2：在二进制里找 PNG/JPEG 起始魔数，切到对应结束标记
+    if let Some(img) = extract_embedded_image(&bytes) {
+        use base64::Engine as _;
+        return base64::engine::general_purpose::STANDARD.encode(img);
+    }
+
     String::new()
+}
+
+/// 从二进制块里抠出内嵌的 PNG / JPEG 图片字节
+///
+/// PNG: 头 `89 50 4E 47 0D 0A 1A 0A`，尾 `IEND` + 4 字节 CRC
+/// JPEG: 头 `FF D8 FF`，尾 `FF D9`
+fn extract_embedded_image(buf: &[u8]) -> Option<&[u8]> {
+    const PNG_SIG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    const PNG_END: &[u8] = b"IEND";
+
+    if let Some(start) = find_sub(buf, PNG_SIG) {
+        // 从 IEND 之后找 4 字节 CRC 结束，即 IEND 块尾 = IEND + 4(CRC)
+        if let Some(rel) = find_sub(&buf[start..], PNG_END) {
+            let end = start + rel + PNG_END.len() + 4;
+            if end <= buf.len() {
+                return Some(&buf[start..end]);
+            }
+            return Some(&buf[start..]);
+        }
+        return Some(&buf[start..]);
+    }
+
+    if let Some(start) = find_sub(buf, &[0xFF, 0xD8, 0xFF]) {
+        if let Some(rel) = find_sub(&buf[start..], &[0xFF, 0xD9]) {
+            let end = start + rel + 2;
+            if end <= buf.len() {
+                return Some(&buf[start..end]);
+            }
+        }
+    }
+
+    None
+}
+
+/// 朴素子串查找（needle 非空）
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// 页面批注形式的签章（Type=Seal / Stamp）

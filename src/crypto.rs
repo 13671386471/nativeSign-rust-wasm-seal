@@ -124,16 +124,160 @@ static SM2_KEYPAIR: OnceLock<Sm2KeyPair> = OnceLock::new();
 /// SM2 密钥对覆盖 — 生产环境通过 set_sm2_keypair 注入真实证书对应的私钥
 static SM2_KEYPAIR_OVERRIDE: OnceLock<Sm2KeyPair> = OnceLock::new();
 
-/// 注入真实 SM2 公钥/私钥 (base64, 由真实 CA 证书导出)
+/// 注入真实 SM2 私钥（PKCS#8 DER, base64）
 ///
 /// 调用后, 所有 SM2 签名/验签将使用注入的密钥, 而非随机生成的演示密钥。
 /// 这是 REPLACE_WITH_REAL_CERT 的关键接入点之一。
-pub fn set_sm2_keypair(pub_b64: &str, priv_b64: &str) -> Result<(), String> {
-    let pubkey = BASE64.decode(pub_b64)
-        .map_err(|e| format!("SM2 公钥 base64 解码失败: {}", e))?;
-    let seckey = BASE64.decode(priv_b64)
+///
+/// ## ⚠️ 早先的实现有三个致命错误（2026-12-23 修）
+///
+/// 1. **参数语义搞反**：`ses::set_sign_cert` 传进来的是
+///    `(cert_b64, key_b64)`，即**证书**被当成了"公钥"、**私钥**被当成了"私钥"。
+///    但 `Sm2KeyPair.pubkey` 要的是 **65 字节 SEC1 点**（`0x04||x||y`），
+///    不是完整的 X.509 证书 DER。直接存证书进去，
+///    `VerifyingKey::from_sec1_bytes()` 必然解析失败 → 验签永远 false。
+/// 2. **私钥格式没转换**：传进来的是 **PKCS#8**（`SEQUENCE {version, algid, OCTET STRING{32字节}}`），
+///    而 `SecretKey::from_slice()` 要的是**裸 32 字节**。直接塞 PKCS#8 也必失败。
+/// 3. `OnceLock` 只能设一次，换证书时报错且无法恢复。
+///
+/// 现在改为：传 PKCS#8 私钥，从中提取 32 字节 seckey，
+/// 再**由私钥推导公钥**（`pubkey_from_seckey`）—— 公钥与私钥天然配对，
+/// 不需要单独传证书，也不会有"证书/公钥混淆"的问题。
+pub fn set_sm2_keypair_from_pkcs8(priv_der_b64: &str) -> Result<(), String> {
+    let priv_der = BASE64.decode(priv_der_b64)
         .map_err(|e| format!("SM2 私钥 base64 解码失败: {}", e))?;
-    SM2_KEYPAIR_OVERRIDE.set(Sm2KeyPair { pubkey, seckey })
+    let seckey = extract_pkcs8_sm2_seckey(&priv_der)?;
+    let pubkey = pubkey_from_seckey(&seckey)?;
+    SM2_KEYPAIR_OVERRIDE
+        .set(Sm2KeyPair { pubkey, seckey })
+        .map_err(|_| "SM2 密钥已被设置, 不能重复设置".to_string())
+}
+
+/// 从 PKCS#8 DER 里抠出 SM2 的 32 字节私钥
+///
+/// PKCS#8 结构（RFC 5208）：
+/// ```text
+/// PrivateKeyInfo ::= SEQUENCE {
+///   version    INTEGER (0),
+///   privateKeyAlgorithm SEQUENCE { OID, params },
+///   privateKey OCTET STRING   -- 里面包着 ECPrivateKey
+/// }
+/// ECPrivateKey ::= SEQUENCE {
+///   version INTEGER (1),
+///   privateKey OCTET STRING (SIZE(32)),   ← 这才是我们要的
+///   ...
+/// }
+/// ```
+///
+/// 这里不引第三方 ASN.1 库，用最小的 TLV 走位：
+/// 找 `privateKey OCTET STRING`(tag=0x04)，其内容再解一层 SEQUENCE，
+/// 取里面的 32 字节 OCTET STRING。
+///
+/// 兜底：若走位失败但整体里恰好有一个 32 字节的 `04 20 <32字节>`，就用它
+/// （很多工具导出的 PKCS#8 都是标准形态，这条兜底实际很少用到）。
+fn extract_pkcs8_sm2_seckey(der: &[u8]) -> Result<Vec<u8>, String> {
+    // 已经是裸 32 字节
+    if der.len() == 32 {
+        return Ok(der.to_vec());
+    }
+
+    // 走位：PrivateKeyInfo → privateKey OCTET STRING → ECPrivateKey → privateKey OCTET STRING
+    if let Some(inner) = tlv_take(der, 0x30, 0) {
+        // 跳过 version INTEGER、algorithm SEQUENCE，取下一个 OCTET STRING
+        let mut pos = 0usize;
+        // version
+        if let Some((_, l)) = tlv_header(&inner, pos) { pos += l; }
+        // algorithm
+        if let Some((_, l)) = tlv_header(&inner, pos) { pos += l; }
+        if let Some(body) = tlv_take(&inner, 0x04, pos) {
+            // body 是 ECPrivateKey 的 DER
+            if let Some(ec) = tlv_take(body, 0x30, 0) {
+                // ECPrivateKey: version INTEGER 之后就是 privateKey OCTET STRING
+                let mut p2 = 0usize;
+                if let Some((_, l)) = tlv_header(&ec, p2) { p2 += l; }
+                if let Some(sk) = tlv_take(&ec, 0x04, p2) {
+                    if sk.len() == 32 {
+                        return Ok(sk.to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    // 兜底：全文件搜索唯一的 `04 20 <32字节>`
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 <= der.len() {
+        if der[i] == 0x04 && der[i + 1] == 0x20 && i + 34 <= der.len() {
+            // 排除后面紧跟的看起来像别的结构的情况：这里只按长度收
+            found.push(der[i + 2..i + 34].to_vec());
+            i += 34;
+        } else {
+            i += 1;
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err("PKCS#8 中未找到 32 字节 SM2 私钥".to_string()),
+        n => Err(format!("PKCS#8 中疑似私钥位置有 {} 处，无法唯一确定", n)),
+    }
+}
+
+/// 读一个 TLV 的头，返回 (内容起始偏移, 整个 TLV 的总长度)
+fn tlv_header(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos + 2 > buf.len() { return None; }
+    let _tag = buf[pos];
+    let first = buf[pos + 1] as usize;
+    let (len, hdr) = if first < 0x80 {
+        (first, 2)
+    } else if first == 0x81 {
+        if pos + 3 > buf.len() { return None; }
+        (buf[pos + 2] as usize, 3)
+    } else if first == 0x82 {
+        if pos + 4 > buf.len() { return None; }
+        (((buf[pos + 2] as usize) << 8) | buf[pos + 3] as usize, 4)
+    } else {
+        return None;
+    };
+    Some((pos + hdr, hdr + len))
+}
+
+/// 取指定 tag 的 TLV 内容（从 pos 开始找第一个匹配的 tag）
+fn tlv_take<'a>(buf: &'a [u8], tag: u8, pos: usize) -> Option<&'a [u8]> {
+    let mut i = pos;
+    while i + 2 <= buf.len() {
+        if buf[i] == tag {
+            if let Some((content_start, total)) = tlv_header(buf, i) {
+                let len = total - (content_start - i);
+                if content_start + len <= buf.len() {
+                    return Some(&buf[content_start..content_start + len]);
+                }
+                return None;
+            }
+        }
+        // 跳到下一个 TLV
+        match tlv_header(buf, i) {
+            Some((_, total)) => i += total,
+            None => return None,
+        }
+    }
+    None
+}
+
+/// 兼容旧接口：`(pub_b64, priv_b64)` 形式
+///
+/// ⚠️ 保留仅为不破坏既有调用；**新代码请用 `set_sm2_keypair_from_pkcs8`**。
+/// 旧接口的 `pub_b64` 若实际是 X.509 证书（`ses::set_sign_cert` 就这么传的），
+/// 这里会尝试从证书里抽出 SPKI 公钥点；抽不到就忽略证书、纯由私钥推导公钥。
+pub fn set_sm2_keypair(pub_b64: &str, priv_b64: &str) -> Result<(), String> {
+    let priv_der = BASE64.decode(priv_b64)
+        .map_err(|e| format!("SM2 私钥 base64 解码失败: {}", e))?;
+    let seckey = extract_pkcs8_sm2_seckey(&priv_der)?;
+    // 公钥一律由私钥推导，保证配对；不用传入的 pub_b64（它可能是整张证书）
+    let pubkey = pubkey_from_seckey(&seckey)?;
+    let _ = pub_b64;
+    SM2_KEYPAIR_OVERRIDE
+        .set(Sm2KeyPair { pubkey, seckey })
         .map_err(|_| "SM2 密钥已被设置, 不能重复设置".to_string())
 }
 

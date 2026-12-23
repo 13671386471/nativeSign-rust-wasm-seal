@@ -15,17 +15,24 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 /// ⚠️ 这个值 = 预留的**物理字节数 × 2**，写入时是等长覆盖，改小会让签名放不下、
 /// 改大则每枚章都多背一份空白。取值的依据（实测，见 `test/diag-pkcs7-size.mjs`）：
 ///
-/// | 场景                                   | PKCS#7 实际大小 |
-/// |----------------------------------------|-----------------|
-/// | 当前 Mock 证书（SM2 487B / RSA 886B）  | 1568 / 1569 B   |
-/// | 真实 CA 证书（典型 1.5~2KB 证书链）    | 约 4~6 KB       |
-/// | 含完整证书链 + 时间戳（RFC3161 token） | 可达 8 KB 以上  |
+/// | 场景                                        | PKCS#7 实际大小 |
+/// |---------------------------------------------|-----------------|
+/// | Mock 证书 + **真 SM2 DER 签名**（当前实现） | 2738 B          |
+/// | 真实 CA 证书（典型 1.5~2KB 证书链）         | 约 4~6 KB       |
+/// | 含完整证书链 + 时间戳（RFC3161 token）      | 可达 8 KB 以上  |
 ///
-/// 原值 16384（8KB）是为「真实证书链 + 时间戳」预留的，在 Mock 证书下冗余 80%。
-/// 现降到 4096（2KB）：Mock 证书下实测仅用 1568B，尚余 480B；
-/// **但接入真实 CA 证书链或 TSA 时间戳后会溢出**（超限会明确报错，不会写出坏文件）。
-/// 届时按实际证书大小上调即可，这个常量是唯一的调节点。
-const SIGNATURE_CONTENTS_SIZE: usize = 4096;
+/// ## 为什么从 4096 上调到 12288（2026-12-23）
+///
+/// 4096（2KB）是按**旧的假签名**定的：当时 SM2 签名返回 64 字节裸 r||s。
+/// 2026-12-14 换成 libsm 真实现后，签名变成 **DER 编码的 ASN.1 SEQUENCE{r,s}**
+/// （70~72 字节），叠加 SES 证书后 PKCS#7 涨到 **2738 B，超出 2048 B 预留 34%**，
+/// 直接导致 PDF 盖章报「印章未能嵌入文档」并回滚。
+///
+/// 上调到 12288（6KB）留足富余：
+///   · 当前 2738 B 只占 45%
+///   · 后续接入真实 CA 证书链（4~6KB）也放得下
+///   · 若接入 RFC3161 时间戳仍不够，按报错给出的建议值再上调即可
+const SIGNATURE_CONTENTS_SIZE: usize = 12288;
 
 /// 印章引擎 — 管理印章的嵌入、位置计算、骑缝章分割
 pub struct SealEngine;
@@ -765,11 +772,23 @@ fn fill_pkcs7_signatures(
             ses::SealAlgorithm::Rsa => crypto::sha256(&hash_data),
         };
 
-        let ses_sig_der = ses::build_mock_ses_signature(&ses_params, &hash_data);
-
-        let pkcs7_der = pkcs7::build_mock_pkcs7(
+        // ## 必须用 detached 版本（2026-12-23 16:00 修）
+        //
+        // 签名字典声明的是 `/SubFilter /adbe.pkcs7.detached`，语义为
+        // 「签名值与被签内容分离」：
+        //   · 被签内容 = ByteRange 指向的 PDF 原始字节
+        //   · `/Contents` 只放 SignedData 骨架，**不能带 eContent**
+        //   · eContentType 必须是 `id-data`(1.2.840.113549.1.7.1)
+        //
+        // 早先调用 `build_mock_pkcs7` 会塞入 SES_Signature 作为 eContent，
+        // 且 eContentType 用的是国密 `1.2.156.10197.6.1.4.1`。
+        // Acrobat / Foxit / pdfsig 读到 eContent 后会**优先拿它当被签内容**
+        // 重算摘要，得到 SM3(SES_Signature) 而非 SM3(ByteRange)，
+        // 与 signedAttrs.messageDigest 必然不符 → 报「签名验证失败，文档已被篡改」。
+        //
+        // 顺带修掉 RSA 分支的双层哈希（见 pkcs7.rs 的铁律说明）。
+        let pkcs7_der = pkcs7::build_detached_pkcs7(
             algorithm,
-            &ses_sig_der,
             &doc_hash,
             ses_params.sign_time,
         );

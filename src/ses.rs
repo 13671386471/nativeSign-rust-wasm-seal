@@ -120,7 +120,10 @@ pub fn set_sign_cert(alg: &str, cert_b64: &str, key_b64: &str) -> Result<(), Str
     CERT_OVERRIDE.with(|c| { c.borrow_mut().insert(algorithm, cert); });
     KEY_OVERRIDE.with(|c| { c.borrow_mut().insert(algorithm, key); });
     if algorithm == SealAlgorithm::Sm2 {
-        crypto::set_sm2_keypair(cert_b64, key_b64)?;
+        // ⚠️ 这里必须传**私钥**给 set_sm2_keypair，公钥由私钥推导。
+        // 早先传的是 (cert_b64, key_b64) —— 把整张 X.509 证书当成 65 字节 SEC1 公钥，
+        // VerifyingKey::from_sec1_bytes() 必然失败 → 验签永远 false。
+        crate::crypto::set_sm2_keypair_from_pkcs8(key_b64)?;
     }
     Ok(())
 }

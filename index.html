@@ -669,7 +669,7 @@
         </button>
         <div class="menu" id="saveMenu">
           <button data-act="pdf">保存为 PDF<span class="tip">下载</span></button>
-          <button data-act="ofd">保存为 OFD<span class="tip">占位</span></button>
+          <button data-act="ofd">保存为 OFD<span class="tip">下载</span></button>
         </div>
       </div>
 
@@ -1111,6 +1111,9 @@
       );
 
       window.OFD_Plugin = bridge.createOFDPlugin(wasmModule);
+      // 暴露原始 wasm 模块，供诊断/测试调用未进 bridge 的底层接口
+      // （如 get_sm2_pubkey 校验注入证书是否生效）
+      window.__wasmModule = wasmModule;
       window._wasmReady = true;
       console.log('[boot] OFD_Plugin API 就绪');
 
@@ -2064,10 +2067,26 @@
     if (isSignedReadonly()) { toast('只读模式下不可保存'); return; }
     var p = plugin();
 
-    // OFD 导出未实现 —— 平台只对 PDF 做增量签名，raw_data 始终是 PDF 字节，
-    // 强行落盘会得到一个改了后缀的 PDF。
-    if (fmt === 'ofd') {
-      toast('OFD 导出需 Rust 层实现（已列为占位项），本次不生成文件');
+    // 保存格式必须与当前文档类型一致。
+    //
+    // 这里**不是**"OFD 未实现"—— OFD 签章嵌入早已实现（src/ofd_sign.rs，
+    // 按 GB/T 33190-2016 在 ZIP 内写 Signs/Sign_N/{Sign_N.xml, Seal.esl, SignedValue.dat}）。
+    // 真正要防的是**跨格式改名**：OFD 文档的 raw_data 是 OFD 的 ZIP 字节，
+    // 若存成 .pdf 就得到一个改错后缀的 ZIP；PDF 反之亦然。
+    // 所以判据是"文档类型 == 目标格式"，而不是硬禁 ofd。
+    //
+    // 文档类型必须问引擎（p.GetDocType()），不能看文件名后缀 ——
+    // 用户可能把 .ofd 改名成别的，而 raw_data 的实际类型由加载时判定。
+    var docFmt = 'pdf';
+    try {
+      var t = await p.GetDocType();
+      docFmt = (String(t).toLowerCase() === 'ofd') ? 'ofd' : 'pdf';
+    } catch (typeErr) {
+      console.warn('[save] 读取文档类型失败，按文件名兜底:', typeErr);
+      docFmt = /\.ofd$/i.test(S.fileName || '') ? 'ofd' : 'pdf';
+    }
+    if (fmt !== docFmt) {
+      toast('当前是 ' + docFmt.toUpperCase() + ' 文档，只能保存为 .' + docFmt);
       return;
     }
 

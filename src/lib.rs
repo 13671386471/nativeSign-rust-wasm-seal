@@ -402,7 +402,7 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
                     // 构建 SES 参数
                     let ses_params = ses::ses_params_from_seal_info(&seal.seal_info, algorithm);
 
-                    // 构建 MOCK SES_Signature
+                    // 构建 MOCK SES_Signature（仅 OFD 需要；PDF detached 不用）
                     let ses_sig_der = ses::build_mock_ses_signature(&ses_params, &doc_data);
 
                     // 计算文档摘要
@@ -412,12 +412,24 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
                     };
 
                     // 构建 PKCS#7
-                    let pkcs7_der = pkcs7::build_mock_pkcs7(
-                        algorithm,
-                        &ses_sig_der,
-                        &doc_hash,
-                        ses_params.sign_time,
-                    );
+                    //
+                    // ⚠️ PDF 必须用 **detached** 版本：`/SubFilter adbe.pkcs7.detached`
+                    // 的语义是签名值与被签内容分离，容器里不能带 eContent，
+                    // 且 eContentType 必须是 id-data。否则验签器会拿 eContent
+                    // 当被签内容算摘要，与 messageDigest 不符 → 报「已被篡改」。
+                    let pkcs7_der = match doc_type {
+                        types::DocType::Pdf => pkcs7::build_detached_pkcs7(
+                            algorithm,
+                            &doc_hash,
+                            ses_params.sign_time,
+                        ),
+                        types::DocType::Ofd => pkcs7::build_mock_pkcs7(
+                            algorithm,
+                            &ses_sig_der,
+                            &doc_hash,
+                            ses_params.sign_time,
+                        ),
+                    };
 
                     seal.signature = Some(pkcs7_der);
                 }
@@ -1662,12 +1674,20 @@ pub async fn embed_signatures() -> Result<i32, JsValue> {
                     ses::SealAlgorithm::Rsa => crypto::sha256(&doc_data),
                 };
 
-                let pkcs7_der = pkcs7::build_mock_pkcs7(
-                    algorithm,
-                    &ses_sig_der,
-                    &doc_hash,
-                    ses_params.sign_time,
-                );
+                // PDF 走 detached、OFD 走带 SES 内容的旧格式（同 save_to，理由见该处注释）
+                let pkcs7_der = match doc_type {
+                    types::DocType::Pdf => pkcs7::build_detached_pkcs7(
+                        algorithm,
+                        &doc_hash,
+                        ses_params.sign_time,
+                    ),
+                    types::DocType::Ofd => pkcs7::build_mock_pkcs7(
+                        algorithm,
+                        &ses_sig_der,
+                        &doc_hash,
+                        ses_params.sign_time,
+                    ),
+                };
 
                 seal.signature = Some(pkcs7_der);
             }

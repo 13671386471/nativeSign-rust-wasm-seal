@@ -1584,6 +1584,35 @@ fn parse_page_annotations(
                     _ => {}
                 }
             }
+            // ⚠️ 自闭合标签 `<ImageObject .../>` 走的是 Event::Empty，不是 Event::Start。
+            // 早先只处理了 Start 分支，导致注释里写自闭合 ImageObject 时整个对象被忽略
+            // （objects 为空 → render_ofd_annotation 直接 return → 页面上什么都没有）。
+            // 真实 OFD 里 ImageObject 常带 <Clips> 子元素所以是 Start，
+            // 但我们生成的印章注释是自闭合的，必须两条分支都覆盖。
+            Ok(Event::Empty(ref e)) if in_appearance => {
+                let tag = local_name(e.name().as_ref());
+                match tag.as_str() {
+                    "ImageObject" => {
+                        let mut sub_buf = Vec::new();
+                        if let Ok(obj) = parse_image_object(&mut r, &mut sub_buf, e) {
+                            appearance_objects.push(OfdObject::Image(obj));
+                        }
+                    }
+                    "PathObject" => {
+                        let mut sub_buf = Vec::new();
+                        if let Ok(obj) = parse_path_object(&mut r, &mut sub_buf, e) {
+                            appearance_objects.push(OfdObject::Path(obj));
+                        }
+                    }
+                    "TextObject" => {
+                        let mut sub_buf = Vec::new();
+                        if let Ok(obj) = parse_text_object(&mut r, &mut sub_buf, e, fonts) {
+                            appearance_objects.push(OfdObject::Text(obj));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Ok(Event::End(ref e)) => {
                 let tag = local_name(e.name().as_ref());
                 match tag.as_str() {

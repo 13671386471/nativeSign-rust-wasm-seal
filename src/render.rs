@@ -1079,12 +1079,26 @@ impl RenderEngine {
         ctx.restore();
 
         // 印章叠加 (坐标换算见 render_seal_ofd 注释)
+        //
+        // ⚠️ 已保存的 OFD 里印章信息有**两处**来源：
+        //   · `Signs/Sign_N/Sign_N.xml` 的 `<StampAnnot>` —— 只是位置描述
+        //   · `Pages/Page_N/Annotation.xml` 的 `Type="Stamp"` 注释 —— 真正的可见外观
+        // 重开文档时注释会被 `render_ofd_annotation` 画出；若此处再按 `doc_state.seals`
+        // 画一遍就是**双份重影**。但也不能直接删掉本循环 —— 本次新落、尚未保存的章
+        // 还没有注释，只能靠这里画。
+        //
+        // 判据用「该页是否存在与章位置重合的 Stamp 注释」，而不是 `origin == "pdf"`：
+        // 旧版产物只有 `<StampAnnot>` 没有注释，按 origin 判断会让旧文件里的章直接消失。
         let cw = w;
         let ch = h;
         for seal in &doc_state.seals {
-            if seal.page_index == page.index {
-                self.render_seal_ofd(&ctx, seal, physical_box, cw, ch)?;
+            if seal.page_index != page.index {
+                continue;
             }
+            if Self::annot_already_renders(&page.annotations, seal) {
+                continue;
+            }
+            self.render_seal_ofd(&ctx, seal, physical_box, cw, ch)?;
         }
 
         // 选中框 (与 render_seal_ofd 使用同一套换算)
@@ -1102,6 +1116,38 @@ impl RenderEngine {
         }
 
         Ok(ctx)
+    }
+
+    /// 判断某枚章是否已经由页面注释（Type="Stamp"）画出来了
+    ///
+    /// 用途见 `render_ofd_canvas` 里印章叠加循环的注释：避免重开已签文档时画两遍。
+    ///
+    /// 判据是**位置重合**而不是 ID 相等 —— 写进注释时并没有把 `PlacedSeal.id` 落到
+    /// OFD 里（`<Annot ID>` 是自己新取的流水号，与 `PlacedSeal.id` 无关），
+    /// 所以只能按几何位置匹配。单位换算：注释 `Boundary` 是 mm，
+    /// `PlacedSeal` 是 pt，1pt = 25.4/72 mm。
+    fn annot_already_renders(
+        annotations: &[ofd_parser::OfdAnnotation],
+        seal: &PlacedSeal,
+    ) -> bool {
+        const PT_TO_MM: f64 = 25.4 / 72.0;
+        // 容差 0.5mm：位置在写入时保留 3 位小数，重新解析可能有微小浮点差
+        const TOL: f64 = 0.5;
+
+        let sx = seal.x * PT_TO_MM;
+        let sy = seal.y * PT_TO_MM;
+        let sw = seal.width * PT_TO_MM;
+        let sh = seal.height * PT_TO_MM;
+
+        annotations.iter().any(|a| {
+            if !a.annot_type.eq_ignore_ascii_case("Stamp") {
+                return false;
+            }
+            (a.boundary.x - sx).abs() < TOL
+                && (a.boundary.y - sy).abs() < TOL
+                && (a.boundary.w - sw).abs() < TOL
+                && (a.boundary.h - sh).abs() < TOL
+        })
     }
 
     /// 渲染 OFD 文本对象
@@ -1413,6 +1459,16 @@ impl RenderEngine {
         let sw = seal.width * kx;
         let sh = seal.height * ky;
 
+        // ⚠️ 必须与 PDF 路径（render_seal）一样**真的把印章图画出来**。
+        // 早先这里只画了「红圈 + 印章名 + signed 时的绿勾」，导致 OFD 文档上
+        // 无论用户选了哪枚印章，落章后看到的都是同一个默认外观
+        // （用户报的"章不是我选的那枚"就是这个）。
+        if Self::draw_seal_image(ctx, &seal.seal_info.seal_image, sx, sy, sw, sh) {
+            // 选中框由调用方单独绘制，这里只管印章本体
+            return Ok(());
+        }
+
+        // 回退: 没有任何可用图片时才画圆形 + 文字
         let cx = sx + sw / 2.0;
         let cy = sy + sh / 2.0;
         let radius = sw.min(sh) / 2.0;
@@ -1441,9 +1497,100 @@ impl RenderEngine {
         Ok(())
     }
 
-    // ============================================================
-    // 印章渲染
-    // ============================================================
+// ============================================================
+// 印章图片绘制（PDF / OFD 两条路径共用）
+// ============================================================
+
+/// 把 base64 PNG 印章图绘制到 canvas 指定矩形内。
+///
+/// 返回 `true` 表示成功画上了图片；`false` 表示没有可用图片（调用方应走回退外观）。
+///
+/// ### 为什么抽成公共函数
+///
+/// PDF 路径（`render_seal`）原本内联了这一整套逻辑，而 OFD 路径
+/// （`render_seal_ofd`）**漏掉了** —— 只画「红圈 + 印章名 + 绿勾」，
+/// 于是 OFD 文档上无论用户选哪枚印章，看到的都是同一个默认外观。
+/// 同样是"画章"，两处逻辑必须共用一份，否则迟早再偏一次。
+///
+/// ### 为什么用临时 canvas 中转
+///
+/// `putImageData` 是**直接覆盖**、不做 alpha 混合；`drawImage` 才做 alpha 混合。
+/// 印章 PNG 大量像素 alpha=0（实测 89.3%），必须经 `drawImage` 缩放绘制，
+/// 否则透明区会变成黑块或杂色。
+fn draw_seal_image(
+    ctx: &CanvasRenderingContext2d,
+    seal_image_b64: &str,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+) -> bool {
+    if seal_image_b64.is_empty() {
+        return false;
+    }
+
+    use base64::Engine;
+    let img_bytes = match base64::engine::general_purpose::STANDARD.decode(seal_image_b64) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+
+    // 只保留一份 PNG 解析器（见 decode_png_to_rgba 注释）
+    let (iw, ih, rgba) = match decode_png_to_rgba(&img_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+
+    let window = match web_sys::window() {
+        Some(w) => w,
+        None => return false,
+    };
+    let document = match window.document() {
+        Some(d) => d,
+        None => return false,
+    };
+    let tmp: HtmlCanvasElement = match document
+        .create_element("canvas")
+        .ok()
+        .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
+    {
+        Some(c) => c,
+        None => return false,
+    };
+
+    tmp.set_width(iw);
+    tmp.set_height(ih);
+
+    let tmp_ctx: CanvasRenderingContext2d = match tmp
+        .get_context("2d")
+        .ok()
+        .flatten()
+        .and_then(|c| c.dyn_into::<CanvasRenderingContext2d>().ok())
+    {
+        Some(c) => c,
+        None => return false,
+    };
+
+    let img_data = match web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+        wasm_bindgen::Clamped(&rgba),
+        iw,
+        ih,
+    ) {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+
+    if tmp_ctx.put_image_data(&img_data, 0.0, 0.0).is_err() {
+        return false;
+    }
+
+    ctx.draw_image_with_html_canvas_element_and_dw_and_dh(&tmp, sx, sy, sw, sh)
+        .is_ok()
+}
+
+// ============================================================
+// 印章渲染
+// ============================================================
 
     fn render_seal(
         &self,
@@ -1468,42 +1615,8 @@ impl RenderEngine {
         let radius = sw.min(sh) / 2.0;
 
         // 如果有印章图片, 尝试绘制
-        if !seal.seal_info.seal_image.is_empty() {
-            // 解码 base64 PNG 并绘制
-            use base64::Engine;
-            if let Ok(img_bytes) = base64::engine::general_purpose::STANDARD.decode(&seal.seal_info.seal_image) {
-                // 用 PNG 解码获取像素数据
-                if let Some((iw, ih, rgba)) = decode_png_to_rgba(&img_bytes) {
-                    // 创建临时 canvas 绘制图片 (带 alpha 通道)
-                    let window = web_sys::window().ok_or(JsValue::from_str("无 window"))?;
-                    let document = window.document().ok_or(JsValue::from_str("无 document"))?;
-                    if let Ok(tmp_canvas) = document.create_element("canvas") {
-                        let tmp: HtmlCanvasElement = tmp_canvas.dyn_into().map_err(|_| JsValue::from_str("canvas 转换失败"))?;
-                        tmp.set_width(iw);
-                        tmp.set_height(ih);
-                        if let Ok(tmp_ctx_obj) = tmp.get_context("2d") {
-                            if let Some(tmp_ctx_obj) = tmp_ctx_obj {
-                                if let Ok(tmp_ctx) = tmp_ctx_obj.dyn_into::<CanvasRenderingContext2d>() {
-                                    // 创建 ImageData 并绘制
-                                    if let Ok(img_data) = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
-                                        wasm_bindgen::Clamped(&rgba), iw, ih,
-                                    ) {
-                                        let _ = tmp_ctx.put_image_data(&img_data, 0.0, 0.0);
-                                        // 先用 clearRect 清一遍：putImageData 是**直接覆盖**，
-                                        // 不做 alpha 混合，残留像素会让透明区域出现杂色。
-                                        // 这里新建的 canvas 本就是空的，属防御性写法。
-                                        // 缩放绘制到主 canvas（drawImage 会做 alpha 混合，透明正常）
-                                        let _ = ctx.draw_image_with_html_canvas_element_and_dw_and_dh(
-                                            &tmp, sx, sy, sw, sh,
-                                        );
-                                        return Ok(());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if Self::draw_seal_image(ctx, &seal.seal_info.seal_image, sx, sy, sw, sh) {
+            return Ok(());
         }
 
         // 回退: 绘制圆形+文字
