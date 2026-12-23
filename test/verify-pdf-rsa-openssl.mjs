@@ -112,7 +112,9 @@ try {
     return btoa(s);
   })()`);
   const buf = Buffer.from(b64, 'base64');
-  const pdfPath = `${OUT}/verify-pdf-rsa.pdf`;
+  // 带时间戳的临时文件名：`.tmp/verify-pdf-rsa.pdf` 容易被上一次没退干净的
+  // 浏览器进程锁住（Windows 上 writeFileSync 直接 EBUSY），换个名字绕开。
+  const pdfPath = `${OUT}/verify-pdf-rsa-${Date.now()}.pdf`;
   writeFileSync(pdfPath, buf);
   lines.push(`  · 导出 ${buf.length} bytes → ${pdfPath}`);
 

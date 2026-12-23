@@ -109,11 +109,37 @@ pub fn integer(val: i64) -> Vec<u8> {
 }
 
 /// 编码 INTEGER (从原始字节, 已是大端)
+///
+/// ## ⚠️ 必须剥掉多余的前导 `0x00`（DER 最小编码规则）
+///
+/// `ITU-T X.690` 8.3.2：整数的内容字节必须是**最小长度**表示 ——
+/// 只有在最高位为 1（需要符号位）时，才允许一个 `0x00` 前导字节；
+/// 反过来，若已有前导 `0x00` 而次字节最高位是 0，那个 `0x00` 就是**冗余的**。
+///
+/// 这条规则在 SM2 签名值上必然被触发：SM2 的 `r` / `s` 是**定长 32 字节**
+/// （大端补零对齐），当它们高位为 0 时，`r[0] == 0x00` 而 `r[1] < 0x80`。
+/// 旧实现直接把这个 32 字节原样塞进 INTEGER，于是编码出
+/// `02 20 00 13 f1 …` —— 多了一个 `0x00`，长度报 0x20（32）而非实际有效长度。
+///
+/// 后果实测：
+/// - **OpenSSL 严格拒绝**（`dgst -verify` 报 `Error verifying data`）
+/// - **Rust 侧 `sm2_sig_der_to_raw` 会把前导零吞掉**（见 `while v[0]==0x00`），
+///   所以自家验签**照样通过**
+///
+/// 两边一严一松 → 「自己验全是绿的，第三方全红」，极难定位。
 pub fn integer_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut padded = bytes.to_vec();
+    // 1. 剥掉冗余前导零：只要还剩多于 1 字节，且当前首字节为 0、次字节最高位也为 0，
+    //    这个 0x00 就是纯冗余，删掉。
+    let mut start = 0usize;
+    while start + 1 < bytes.len() && bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0 {
+        start += 1;
+    }
+    let mut padded = bytes[start..].to_vec();
+
     if padded.is_empty() {
         padded.push(0);
     } else if padded[0] & 0x80 != 0 {
+        // 最高位为 1 → 必须补一个 0x00 作为符号位
         padded.insert(0, 0x00);
     }
     tlv(TAG_INTEGER, &padded)

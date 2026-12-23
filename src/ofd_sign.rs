@@ -43,41 +43,270 @@
 //! 修复思路：**补写标准的 `Type="Stamp"` 页面注释**，图片走 `DocumentRes.xml` 的
 //! `MultiMedia` 资源注册。注释属于文档体系，与签名体系独立，任何合规阅读器都必须渲染。
 //!
-//! Sign_N.xml 结构 (GB/T 33190-2016 第 18 章 签章):
+//! Sign_N.xml 结构 —— **严格按 GB/T 33190-2016 第 18 章**（2026-12-23 16:20 重写）
+//!
 //! ```xml
-//! <ofd:Signatures xmlns:ofd="http://www.ofdspec.org/2016">
-//!   <ofd:Signature ID="s1" Type="Seal">
-//!     <ofd:SignedData>
-//!       <ofd:Provider ProviderName="..."/>
-//!       <ofd:SignatureMethod Algorithm="1.2.156.10197.1.501"/>
-//!       <ofd:SignatureDateTime>2026-07-10T16:30:00+08:00</ofd:SignatureDateTime>
-//!       <ofd:References>
-//!         <ofd:Ref ID="r1" Type="OFD" FileRef="../../Document.xml">
-//!           <ofd:CheckValue>base64(sm3_hash)</ofd:CheckValue>
-//!         </ofd:Ref>
-//!       </ofd:References>
-//!       <ofd:StampAnnot ID="stamp-000">
-//!         <ofd:PageRef PageRef="1"/>
-//!         <ofd:Boundary x="83.61" y="112.18" w="42.33" h="42.33"/>
-//!       </ofd:StampAnnot>
-//!     </ofd:SignedData>
-//!     <ofd:SignedValue FileRef="SignedValue.dat"/>
+//! <ofd:Signature xmlns:ofd="http://www.ofdspec.org/2016">
+//!   <ofd:SignedInfo>
+//!     <ofd:Provider ProviderName="..." Version="1.0"/>
+//!     <ofd:SignatureMethod>1.2.156.10197.1.501</ofd:SignatureMethod>
+//!     <ofd:SignatureDateTime>20261223162000</ofd:SignatureDateTime>
+//!     <ofd:References CheckMethod="1.2.156.10197.1.401">
+//!       <ofd:Reference FileRef="/Doc_0/Document.xml">
+//!         <ofd:CheckValue>base64(sm3)</ofd:CheckValue>
+//!       </ofd:Reference>
+//!     </ofd:References>
+//!     <ofd:StampAnnot ID="1003" PageRef="1" Boundary="94.06 141.99 42.33 42.33"/>
 //!     <ofd:Seal>
-//!       <ofd:SealObj Type="OFD" BaseLoc="Seal.esl"/>
+//!       <ofd:BaseLoc>/Doc_0/Signs/Sign_0/Seal.esl</ofd:BaseLoc>
 //!     </ofd:Seal>
-//!   </ofd:Signature>
-//! </ofd:Signatures>
+//!   </ofd:SignedInfo>
+//!   <ofd:SignedValue>/Doc_0/Signs/Sign_0/SignedValue.dat</ofd:SignedValue>
+//! </ofd:Signature>
 //! ```
+//!
+//! ## 与旧实现的差异（这些都是第三方阅读器认不出签名的直接原因）
+//!
+//! | 项 | 旧实现（错） | 标准 |
+//! |---|---|---|
+//! | 根节点 | `<ofd:Signatures>` 包 `<ofd:Signature>` | **单签名文件根就是 `<ofd:Signature>`** |
+//! | 中间层 | 多一层 `<ofd:SignedData>` | 无此节点，`SignedInfo` 直接挂在 `Signature` 下 |
+//! | 摘要节点名 | `SignedInfo` 被改名成 `SignedData` | 必须叫 `SignedInfo` |
+//! | SignatureMethod | 属性 `Algorithm="OID"` | **元素文本** `>OID<` |
+//! | SignatureDateTime | `2026-07-10T16:30:00+08:00` | `20261223162000`（14 位无分隔）|
+//! | References | 无 `CheckMethod` | **必须有** `CheckMethod="1.2.156.10197.1.401"` |
+//! | 摘要子节点 | `<ofd:Ref ID Type FileRef>` | **`<ofd:Reference FileRef>`**，无 ID/Type |
+//! | FileRef 路径 | `../../Document.xml` 相对路径 | **包内绝对** `/Doc_0/Document.xml` |
+//! | StampAnnot | 子元素 `<ofd:PageRef PageRef>` + `<ofd:Boundary x y w h>` | **属性** `PageRef="1"` `Boundary="x y w h"` |
+//! | StampAnnot@ID | `stamp-000`（自造串）| **必须等于页面注释的 `Annot@ID`**（纯数字）|
+//! | Seal 位置 | `<ofd:Seal><ofd:SealObj BaseLoc>` | **`<ofd:Seal><ofd:BaseLoc>`** |
+//! | Seal 层级 | 在 `Signature` 下、`SignedData` 外 | **在 `SignedInfo` 内** |
+//! | SignedValue | 属性 `FileRef="..."` | **元素文本** `>path<` |
+//!
+//! 福昕按 XSD 解析时找不到 `SignedInfo` 就直接判定「无签名」，
+//! 连签章都不显示 —— 这正是用户报的「OFD 签完福昕识别不到电子签名」。
+//!
+//! 另外必须有 **`<Doc_0/Signs/Signatures.xml>`** 签名列表文件，
+//! 且 `OFD.xml` 的 `DocBody` 下要写 `<ofd:Signatures>Doc_0/Signs/Signatures.xml</ofd:Signatures>`
+//! —— 不是旧实现的 `<Signs><SignID>`（标准表3 里 DocBody 的子元素没有 `Signs`）。
 
 use crate::types::*;
 use crate::ses;
-use crate::pkcs7;
+// pkcs7 已不再使用（SignedValue.dat 改为裸 SES_Signature，见 3k-2）
 use crate::crypto;
 use std::io::{Read, Write};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 /// OFD XML 命名空间
 const OFD_NS: &str = "http://www.ofdspec.org/2016";
+
+/// SM3 摘要算法 OID（`References@CheckMethod` 用）
+const OID_SM3: &str = "1.2.156.10197.1.401";
+
+/// 确保 `OFD.xml` 的根元素带 `DocType="OFD"`
+///
+/// `GB/T 33190-2016` 7.4 表3：`OFD` 根元素的属性是
+/// `Version`（必选）、`DocType`（**必选**，取值 `OFD`）。
+///
+/// 原 `sample.ofd` 只写了 `Version="1.1"`，没有 `DocType`。虽然多数阅读器
+/// 容忍，但严格实现会因此不把它认作标准 OFD 存档，进而影响后续签名识别。
+///
+/// 返回 `Some(new_xml)` 表示有修改；`None` 表示本来就是对的（或无根元素）。
+fn ensure_doc_type(ofd_xml: &str) -> Option<String> {
+    // 定位根元素开标签 `<OFD ...>` / `<ofd:OFD ...>`
+    let (open_pos, name_len) = ["<ofd:OFD", "<OFD"]
+        .iter()
+        .filter_map(|t| ofd_xml.find(t).map(|p| (p, t.len())))
+        .min_by_key(|(p, _)| *p)?;
+
+    let after_name = open_pos + name_len;
+    // 找这个开标签的 '>'
+    let gt = ofd_xml[after_name..].find('>')? + after_name;
+    let tag_body = &ofd_xml[open_pos..gt];
+
+    // 已经有 DocType 就不动（可能是 `DocType="OFD"` 或别的值）
+    if tag_body.contains("DocType") {
+        return None;
+    }
+
+    // 插到 `Version="..."` 之后，保持属性顺序与标准示例一致
+    // （`<ofd:OFD xmlns:ofd="..." DocType="OFD" Version="1.1">`）
+    let insert_at = if let Some(vpos) = tag_body.find("Version=") {
+        // 跳到 Version 属性值的结束引号之后
+        let quote = tag_body.as_bytes().get(vpos + 8).copied().unwrap_or(b'"') as char;
+        match tag_body[vpos + 9..].find(quote) {
+            Some(q) => open_pos + vpos + 9 + q + 1,
+            None => gt,
+        }
+    } else {
+        // 没有 Version（畸形）就贴在标签名后
+        after_name
+    };
+
+    let mut out = String::with_capacity(ofd_xml.len() + 16);
+    out.push_str(&ofd_xml[..insert_at]);
+    out.push_str(" DocType=\"OFD\"");
+    out.push_str(&ofd_xml[insert_at..]);
+    Some(out)
+}
+
+/// 把包内所有 XML 的命名空间统一成 `GB/T 33190` 规定的
+/// `http://www.ofdspec.org/2016`
+///
+/// ## 为什么必须做（这是「福昕不认签名」的最终根因）
+///
+/// `sample.ofd` 的根元素写的是：
+/// ```xml
+/// <OFD xmlns="http://ns.ofd.cn/ofd" Version="1.1">
+/// ```
+/// 这是某些国产工具用的私有命名空间。于是 `OFD.xml` 里我们插入的
+/// `<Signatures>Doc_0/Signs/Signatures.xml</Signatures>` —— 它没有前缀、
+/// 继承根元素的默认命名空间 —— 实际展开后是：
+///
+/// ```text
+/// {http://ns.ofd.cn/ofd}Signatures      ← 私有命名空间
+/// ```
+///
+/// 而 `GB/T 33190` 7.4 规定 `DocBody/Signatures` 属于
+/// `{http://www.ofdspec.org/2016}Signatures`。福昕按标准去找，**找不到**
+/// 这个节点，就认为整份文档没有签名入口 → 左侧不出现「管理数字签名」。
+///
+/// 我们自己的 `Signatures.xml` / `Signature.xml` 写的是标准命名空间，
+/// 但入口点（`OFD.xml` 的 `Signatures`）落在私有命名空间上，两者对不上。
+/// 这解释了为什么「章能看到、签名却认不出」：章的外观走
+/// `Page/@BaseLoc`+`Annotation.xml`，福昕那边同样宽松匹配；而签名入口
+/// 是严格按命名空间找的。
+///
+/// ## 为什么放在最前面、且只改 XML 声明部分
+///
+/// 命名空间声明是 `xmlns="..."` / `xmlns:ofd="..."` 这类属性，只出现在
+/// 根元素上。直接做字符串替换即可，不需要重建 XML 树。
+///
+/// ⚠️ **必须在计算任何摘要之前执行** —— 摘要是对文件字节算的，改完命名
+/// 空间再算才与最终产物一致。本函数在 `embed_seals_to_ofd` 一开始（读完
+/// ZIP、解析 Document.xml 之前）就调用。
+///
+/// 我们自己的解析器全部用 `local_name()`（忽略前缀与命名空间）匹配元素，
+/// 所以改名后解析行为不变。
+fn normalize_namespace(files: &mut std::collections::HashMap<String, Vec<u8>>) {
+    for (name, content) in files.iter_mut() {
+        if !name.to_lowercase().ends_with(".xml") {
+            continue;
+        }
+        let text = match std::str::from_utf8(content) {
+            Ok(t) => t,
+            // 不是合法 UTF-8 就先不动（OFD 的 XML 规范要求 UTF-8，
+            // 真遇到异常文件宁可保持原样也不破坏字节）
+            Err(_) => continue,
+        };
+        if let Some(fixed) = rewrite_xmlns_values(text) {
+            *content = fixed.into_bytes();
+        }
+    }
+}
+
+/// 把所有 `xmlns="..."` / `xmlns:xxx="..."` 的值改写成标准命名空间
+///
+/// ## 为什么按「属性值」改写，而不是按「整个字符串」替换
+///
+/// 最初实现是拿一串候选旧命名空间做 `str::replace`。这有两个坑：
+///
+/// 1. **替换顺序敏感**：`"http://www.ofdspec.org"` 是
+///    `"http://www.ofdspec.org/2016/"` 的前缀，先替换短的会把长的
+///    改写成 `http://www.ofdspec.org/2016`，而它又是另一个候选 ——
+///    再替换一次就叠成 `...20162016`（实测确实炸出
+///    `http://www.ofdspec.org/20162016/20162016/20162016/2016`）。
+/// 2. **可能误伤正文**：文档内容里若出现同样字符串会被一起改掉。
+///
+/// 按属性值改写则完全避开这两个问题：只认 `xmlns` 开头的属性名，
+/// 值不是目标值才替换，且一次成型、不会二次命中。
+///
+/// 返回 `Some(new)` 表示有改动，`None` 表示本来就符合（无需写回）。
+fn rewrite_xmlns_values(xml: &str) -> Option<String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut changed = false;
+
+    loop {
+        // 找下一个 `xmlns` 出现处（属性名必须以 `xmlns` 开头，后接 `=` 或 `:`）
+        let idx = match rest.find("xmlns") {
+            Some(i) => i,
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        // 前面必须是空白或 `<`，避免命中 `data-xmlnsfoo` 之类
+        let prev_ok = idx == 0
+            || rest[..idx]
+                .chars()
+                .next_back()
+                .map(|c| c.is_whitespace() || c == '<')
+                .unwrap_or(false);
+        if !prev_ok {
+            out.push_str(&rest[..idx + 5]);
+            rest = &rest[idx + 5..];
+            continue;
+        }
+
+        // 属性名：xmlns 或 xmlns:prefix
+        let after = &rest[idx + 5..];
+        let attr_name_end = if let Some(colon_rest) = after.strip_prefix(':') {
+            // xmlns:prefix=  —— prefix 到 '=' 为止
+            5 + 1 + colon_rest.find('=').unwrap_or(0)
+        } else {
+            5
+        };
+        // 必须是 `=`
+        let eq_pos = match rest[idx + attr_name_end..].find('=') {
+            Some(p) if rest[idx + attr_name_end + p..].trim_start().starts_with('=') => {
+                idx + attr_name_end + p
+            }
+            _ => {
+                out.push_str(&rest[..idx + 5]);
+                rest = &rest[idx + 5..];
+                continue;
+            }
+        };
+        // 跳过 `=` 后空白，取引号与值
+        let vstart_rel = rest[eq_pos + 1..]
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(0);
+        let vstart = eq_pos + 1 + vstart_rel;
+        let quote = match rest[vstart..].chars().next() {
+            Some(q @ ('"' | '\'')) => q,
+            _ => {
+                out.push_str(&rest[..idx + 5]);
+                rest = &rest[idx + 5..];
+                continue;
+            }
+        };
+        let vbody_start = vstart + 1;
+        let vend = match rest[vbody_start..].find(quote) {
+            Some(p) => vbody_start + p,
+            None => {
+                out.push_str(&rest[..idx + 5]);
+                rest = &rest[idx + 5..];
+                continue;
+            }
+        };
+        let value = &rest[vbody_start..vend];
+
+        // 只改「非标准值」，且只改看起来像命名空间 URI 的（含 ':' 且含 '/'）
+        let looks_like_ns = value.contains('/') && !value.contains(' ');
+        if value != OFD_NS && looks_like_ns {
+            out.push_str(&rest[..vbody_start]);
+            out.push_str(OFD_NS);
+            rest = &rest[vend..];
+            changed = true;
+        } else {
+            out.push_str(&rest[..vbody_start]);
+            rest = &rest[vbody_start..];
+        }
+    }
+
+    if changed { Some(out) } else { None }
+}
 
 /// 嵌入签章到 OFD 文档
 pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, String> {
@@ -101,6 +330,26 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
         file.read_to_end(&mut content).map_err(|e| format!("读取文件内容失败: {}", e))?;
         file_names.push(name.clone());
         files.insert(name, content);
+    }
+
+    // 1b. 【时序关键】把包内所有 XML 的命名空间统一成标准值
+    //
+    // 必须在这里做 —— 早于任何摘要计算、早于任何改写。
+    // 理由见 `normalize_namespace` 的文档注释：`sample.ofd` 用私有命名空间
+    // `http://ns.ofd.cn/ofd`，导致我们插入的 `<Signatures>` 入口落在私有
+    // 命名空间里，福昕按标准 `{http://www.ofdspec.org/2016}Signatures` 找不到。
+    normalize_namespace(&mut files);
+
+    // 1c. 补 `OFD.xml@DocType="OFD"`
+    //
+    // `GB/T 33190` 7.4 表3：`OFD@DocType` 是**必选**属性，取值 `OFD`，
+    // 表明此文件符合 OFD 存档规范。原 `sample.ofd` 缺失该属性，
+    // 严格实现的阅读器可能据此不把它当标准 OFD 处理。
+    if let Some(ofd_bytes) = files.get("OFD.xml").cloned() {
+        let ofd_xml = String::from_utf8_lossy(&ofd_bytes).to_string();
+        if let Some(fixed) = ensure_doc_type(&ofd_xml) {
+            files.insert("OFD.xml".to_string(), fixed.into_bytes());
+        }
     }
 
     // 2. 查找文档根路径 (通常 Doc_0/)
@@ -135,7 +384,19 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
     //   (b) 文档体系：写 Pages/Page_N/Annotation.xml 的 Type="Stamp" 注释 + DocumentRes 图片资源
     // 只做 (a) 时自家引擎能显示（读 StampAnnot 私有约定），但第三方阅读器看不到章。
     // 详见模块头注释「印章的『视觉呈现』与『签名保护』是两套独立体系」。
-    let mut new_sign_ids: Vec<String> = Vec::new();
+    // 签名列表条目：(sign_id, 包内绝对路径)，供最后生成 Signs/Signatures.xml 用
+    //
+    // ⚠️ **必须先装载包内已有条目**，不能从空列表重建。
+    //
+    // 因为本项目「落一枚章嵌一次」，`Signatures.xml` 在每次嵌入时都会被
+    // 重新生成；若这里从 `Vec::new()` 起，第二次签署就会把第一次登记的
+    // 签名从列表里抹掉 —— 包里 `Sign_0/` 的文件还在，但列表里没它，
+    // 阅读器枚举签名时看不到，等于白签。已由 `verify-ofd-multi-seal.mjs` 守住。
+    let existing_list_path = format!("{}/Signs/Signatures.xml", doc_root);
+    let mut sign_entries: Vec<(String, String)> = files
+        .get(&existing_list_path)
+        .map(|bytes| parse_signatures_list(&String::from_utf8_lossy(bytes)))
+        .unwrap_or_default();
 
     // 页注释累积器的 key 是页 Annotation 文件路径，value 是待追加的 <Annot> 片段。
     // 多枚章可能落在同一页上，必须先聚合再一次性写回，否则后写的会覆盖先写的。
@@ -161,10 +422,45 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
         page_id: u32,
         page_hash: Vec<u8>,
         ses_params: ses::SesParams,
+        /// 页面注释的 `Annot@ID`，用作 `StampAnnot@ID`（标准表69 要求两者一致）
+        stamp_annot_id: Option<u32>,
     }
     let mut sign_metas: Vec<SignMeta> = Vec::with_capacity(seals.len());
 
-    for (idx, seal) in seals.iter().enumerate() {
+    // ## 签名编号必须**续接包内已有的 Sign_N**，不能从 0 重新数
+    //
+    // 早期用 `seals.iter().enumerate()` 的下标当编号。问题在于：本项目是
+    // 「落一枚章就立刻嵌一次」，每次 `embed_seals_to_ofd` 都是**独立调用**，
+    // 传入的 `seals` 只含**这一枚**新章 —— `enumerate()` 永远从 0 开始，
+    // 于是第二枚章又写 `Sign_0/`，把第一枚章的签名目录整个覆盖掉。
+    //
+    // 现象：页面上明明落了 3 枚章（可见外观都在），但包里只有
+    // `Sign_0/` 一个签名目录、`Signatures.xml` 只登记 1 条 ——
+    // 其余两枚是**没有密码学签名保护的裸外观**，严格验签器只认 1 条。
+    // 已由 `test/verify-ofd-multi-seal.mjs` 断言守住。
+    //
+    // 正确做法：扫一遍包里所有 `{doc_root}/Signs/Sign_<n>/` 目录，
+    // 取最大 n + 1 作为本次起始编号。
+    let base_idx = {
+        let prefix = format!("{}/Signs/Sign_", doc_root);
+        let mut max_n: Option<usize> = None;
+        for name in files.keys() {
+            if let Some(rest) = name.strip_prefix(&prefix) {
+                // rest 形如 `0/Signature.xml` 或 `0/Seal.esl`
+                let n_str = rest.split('/').next().unwrap_or("");
+                if let Ok(n) = n_str.parse::<usize>() {
+                    max_n = Some(match max_n {
+                        Some(m) => m.max(n),
+                        None => n,
+                    });
+                }
+            }
+        }
+        max_n.map(|n| n + 1).unwrap_or(0)
+    };
+
+    for (offset, seal) in seals.iter().enumerate() {
+        let idx = base_idx + offset;
         let sign_id = format!("Sign_{}", idx);
         let sign_dir = format!("{}/Signs/{}", doc_root, sign_id);
 
@@ -185,10 +481,19 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
 
         // 3c. 构建 SES 参数
         let algorithm = ses::SealAlgorithm::Sm2;
-        let ses_params = ses::ses_params_from_seal_info(&seal.seal_info, algorithm);
+        let mut ses_params = ses::ses_params_from_seal_info(&seal.seal_info, algorithm);
 
-        // 3d. 构建 Seal.esl (SES_Seal DER 编码)
+        // 3d. 构建 Seal.esl (SESeal DER 编码)
+        //
+        // ⚠️ 这里算出来的 DER **必须**原样复用到 `TBS_Sign.eseal` 里。
+        // 早期实现让 `build_tbs_sign()` 内部再调一次 `build_mock_ses_seal()`，
+        // 而每次调用都会用**新的随机 k** 重算 `SESeal.signData` ——
+        // 于是「包内的 Seal.esl」与「SignedValue 里内嵌的 eseal」是两份
+        // 字节不同的结构（实测 11073 vs 11072 字节，签名值 r/s 完全不同）。
+        // 这直接导致验签方按 eseal 内的公钥/结构去比对时前后不一致。
         let seal_esl_der = ses::build_mock_ses_seal(&ses_params);
+        // 回填缓存：`build_tbs_sign()` 会原样复用这一段，不再重算
+        ses_params.eseal_der_cache = Some(seal_esl_der.clone());
         files.insert(format!("{}/Seal.esl", sign_dir), seal_esl_der);
 
         // 3e/3f. Sign_N.xml 与 SignedValue.dat 延后到 3k 生成 ——
@@ -198,6 +503,10 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
         //
         // 没有这一步，第三方阅读器打开就是「没有印章」—— <StampAnnot> 只是位置描述，
         // 不含图片。图片必须以资源 + ImageObject 的形式挂在页面注释上。
+        //
+        // 同时把注释 ID 记进 SignMeta：标准表69 要求 StampAnnot@ID
+        // **就是**被引用注释的 ID，两者必须一致，否则阅读器关联不上外观。
+        let mut stamp_annot_id: Option<u32> = None;
         if let Some((png, iw, ih)) = seal_png_bytes(seal) {
             let res_name = format!("Res/Seal_{}.png", idx);
 
@@ -210,6 +519,7 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
 
             // 记下 ID，稍后注册资源时原样使用（不能重新编号，否则与 ResourceID 脱节）
             new_res_files.push((res_name.clone(), png, media_id));
+            stamp_annot_id = Some(annot_id);
 
             let annot_xml = build_stamp_annot_xml(
                 annot_id, obj_id, media_id, iw, ih, seal,
@@ -233,6 +543,7 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
             page_id,
             page_hash: page_xml_hash,
             ses_params,
+            stamp_annot_id,
         });
     }
 
@@ -281,53 +592,106 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
     let doc_xml_hash = crypto::sm3_hash(&doc_xml_final);
 
     for meta in &sign_metas {
-        let sign_id = format!("Sign_{}", meta.idx);
+        // 标准（GB/T 33190 表1）规定 `Sign_N/` 下的描述文件固定名 **Signature.xml**，
+        // 不是 `Sign_N.xml`。虽然 `Signatures.xml@BaseLoc` 会指明真实路径、
+        // 理论上以 BaseLoc 为准，但严格实现会按标准名硬找 —— 名字不对就当作没有。
+        let sign_file_name = "Signature.xml";
+        let sign_file_path = format!("{}/{}", meta.sign_dir, sign_file_name);
 
-        // 3k-1. 构建 Sign_N.xml（内嵌 doc/page 的 CheckValue）
+        // 3k-0. 【时序关键】把 `TBS_Sign@propertyInfo` 定成签名描述文件的包内绝对路径
+        //
+        // `propertyInfo` 的语义是「指向签名属性文件的包内路径」，
+        // 本项目就是本签名目录下的 `Signature.xml`。
+        // **必须在构建 SES 之前赋值** —— 它会被编进 `TBS_Sign`，
+        // 而 `TBS_Sign` 又是被 SM2 签名的原文，事后改就签错了。
+        let mut ses_params = meta.ses_params.clone();
+        ses_params.property_info = format!("/{}", sign_file_path);
+
+        // 3k-1. 构建 Signature.xml（内嵌 doc/page 的 CheckValue）
+        //
+        // `stamp_annot_id` 必须与页面注释的 Annot@ID 一致（标准表69）。
+        // 取不到注释 ID（比如印章图片解析失败、没写注释）时退回 0 ——
+        // 宁可 ID 对不上，也不能因此整份签署失败。
+        let annot_id = meta.stamp_annot_id.unwrap_or(0);
+
+        // 收集「除 Document.xml + 本页 Content.xml 之外」还需保护的文件。
+        //
+        // 章的外观实际落在三处：页 `Annotation.xml`（Stamp 注释 + ImageObject）、
+        // `DocumentRes.xml`（图片资源注册）、`Res/Seal_N.png`（图片本体）。
+        // 不签它们 → 换图/挪章在摘要层面查不出来。
+        let extra_refs = collect_extra_refs(&files, &doc_root, &meta.page_xml_path);
+
+        // 签名标识：**一处生成、两处使用**。
+        //
+        // `GM/T 0099` 表 B.1 要求 `Signatures.xml` 的 `Signature@ID` 与本条
+        // 描述文件（Signature.xml）根节点的 `ID` **一致**。若两处各算一次
+        // （或其中一处漏写），福昕按列表遍历时比对不上 → 判定该签名无效 →
+        // 直接忽略，表现为「左侧没有『管理数字签名』」。
+        // 因此这里先算好，`build_sign_xml` 与 `sign_entries` 共用同一个值。
+        let sign_id = format!("s{}", meta.idx);
+
         let sign_xml = build_sign_xml(
+            &doc_root,
             &meta.sign_dir,
             &meta.page_xml_path,
             meta.page_id,
+            annot_id,
             meta.seal,
-            meta.idx,
             &doc_xml_hash,
             &meta.page_hash,
-            &meta.ses_params,
+            &extra_refs,
+            &ses_params,
+            &sign_id,
         );
         let sign_xml_bytes = sign_xml.as_bytes();
-        let sign_xml_hash = crypto::sm3_hash(sign_xml_bytes);
 
-        // 3k-2. 构建 SignedValue.dat (PKCS#7 SignedData)
-        // 待签名数据 = 签章描述 XML 的摘要
-        let ses_sig_der = ses::build_mock_ses_signature(&meta.ses_params, sign_xml_bytes);
-        let pkcs7_der = pkcs7::build_mock_pkcs7(
-            meta.ses_params.algorithm,
-            &ses_sig_der,
-            &sign_xml_hash,
-            meta.ses_params.sign_time,
-        );
-        files.insert(format!("{}/SignedValue.dat", meta.sign_dir), pkcs7_der);
+        // 3k-2. 构建 SignedValue.dat
+        //
+        // ## 必须写 **裸 SES_Signature**，不能再包 PKCS#7
+        //
+        // `GM/T 0099-2020` 7.2.2：签名类型为电子签章（`Type="Seal"`）时，
+        // 签名值数据应遵循 GB/T 38540-2020，也就是 `SES_Signature` 结构。
+        //
+        // 旧实现把它包成 PKCS#7 ContentInfo（`1.2.840.113549.1.7.2`），
+        // 福昕按 SES 解析 → 结构不匹配 → 判「签名数据无效」→ 丢弃整个签名，
+        // 左侧连「管理数字签名」入口都不出现。
+        let ses_sig_der = ses::build_mock_ses_signature(&ses_params, sign_xml_bytes);
+        files.insert(format!("{}/SignedValue.dat", meta.sign_dir), ses_sig_der);
 
-        // 3k-3. 保存 Sign_N.xml
-        files.insert(
-            format!("{}/{}.xml", meta.sign_dir, sign_id),
-            sign_xml_bytes.to_vec(),
-        );
-        new_sign_ids.push(format!("{}/{}.xml", meta.sign_dir, sign_id));
+        // 3k-3. 保存 Signature.xml
+        files.insert(sign_file_path.clone(), sign_xml_bytes.to_vec());
+
+        // 记录「签名 ID + 包内绝对路径」，供生成 Signatures.xml 用。
+        // 注意 `sign_id` 必须与上面写进 `Signature.xml@ID` 的**完全相同**。
+        sign_entries.push((sign_id.clone(), format!("/{}", sign_file_path)));
     }
 
-    // 4. 更新 OFD.xml, 添加 Signs 引用
+    // 3l. 写签名列表文件 `Signs/Signatures.xml`（GB/T 33190-2016 第 18.1 章）
+    //
+    // 这是**必需的**：没有它，`OFD.xml` 的 `<Signatures>` 指向空，
+    // 阅读器不知道包内有哪些签名 —— 福昕就是靠它枚举签名的。
+    //
+    // 位置：`{doc_root}/Signs/Signatures.xml`（与 Sign_N 目录同级）
+    let signatures_list_path = format!("{}/Signs/Signatures.xml", doc_root);
+    let signatures_list_xml = build_signatures_list_xml(&sign_entries);
+    files.insert(signatures_list_path.clone(), signatures_list_xml.into_bytes());
+
+    // 4. 更新 OFD.xml：在 DocBody 内写入 <Signatures> 指向签名列表
     //
     // ⚠️ 这里必须**跟随原文件的命名空间写法**。OFD 有两种常见根元素形态：
     //   · 默认命名空间：<OFD xmlns="http://ns.ofd.cn/ofd">   （sample.ofd）
     //   · 前缀命名空间：<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016">（loan.ofd）
     // 原代码无条件插入 `<ofd:Signs>`，在默认命名空间的文件里 `ofd` 前缀**未声明**，
     // 产物直接是非法 XML（`unbound prefix`），外部阅读器一律拒绝解析。
+    //
+    // 另外标准表3 里 DocBody 的子元素是 DocInfo/DocRoot/Versions/**Signatures**，
+    // 没有 `Signs` —— 旧实现写的是 `<Signs><SignID>`，结构完全不对。
     let ofd_xml_path = "OFD.xml";
     if let Some(ofd_xml_data) = files.get(ofd_xml_path).cloned() {
         let ofd_xml = String::from_utf8_lossy(&ofd_xml_data).to_string();
-        let updated_ofd_xml = update_ofd_xml(&ofd_xml, &new_sign_ids)
-            .ok_or_else(|| "无法在 OFD.xml 中定位 <DocBody> 以插入 <Signs>".to_string())?;
+        let entry_path = format!("/{}", signatures_list_path);
+        let updated_ofd_xml = update_ofd_xml(&ofd_xml, &entry_path)
+            .ok_or_else(|| "无法在 OFD.xml 中定位 <DocBody>/<DocRoot> 以插入 <Signatures>".to_string())?;
         files.insert(ofd_xml_path.to_string(), updated_ofd_xml.into_bytes());
     }
 
@@ -579,6 +943,73 @@ fn page_annotation_path(page_xml_path: &str, page_base_loc: &str, doc_root: &str
             .unwrap_or("");
         format!("{}/Annotation.xml", dir)
     }
+}
+
+/// 收集「除 Document.xml + 本页 Content.xml 之外」还需纳入签名保护的文件
+///
+/// ## 为什么必须扩大保护范围（P0-4c）
+///
+/// OFD 的验签模型是「**逐个文件算摘要，与 `References/CheckValue` 比对**」
+/// （见 `GB/T 33190-2016` 18.2）。`References` 里没列的文件，
+/// **完全不受签名保护** —— 改了也不影响验签结果。
+///
+/// 章的外观实际依赖三类文件：
+///
+/// | 文件 | 作用 | 不签的后果 |
+/// |---|---|---|
+/// | `Doc_0/Annotations.xml` | 页注释入口（PageID → FileLoc） | 被改指向别的注释文件，章消失 |
+/// | `Doc_0/Pages/Page_N/Annotation.xml` | Stamp 注释 + ImageObject | **换图/挪章查不出来** |
+/// | `Doc_0/DocumentRes.xml` | 图片资源注册（MultiMedias） | 换 ResourceID 指向别的图 |
+/// | `Doc_0/Res/Seal_N.png` | 印章图片本体 | **直接换掉图片内容** |
+/// | `Doc_0/PublicRes.xml` | 字体等公共资源 | 改动影响版面 |
+///
+/// 只签 `Document.xml` + 单页 `Content.xml` 时，攻击者可以随手改
+/// `Page_1/Annotation.xml` 把章挪到任意位置，摘要校验照样通过。
+///
+/// # 参数
+/// - `files`: 当前包内全部文件（已含本轮新写入的注释/资源）
+/// - `doc_root`: 文档根目录名（如 `Doc_0`）
+/// - `page_xml_path`: 本签名对应的页内容文件路径（**已由调用方单独签，这里跳过**）
+///
+/// # 返回
+/// `(包内绝对路径, SM3 摘要)` 列表，顺序稳定（按路径排序）以便输出可复现。
+fn collect_extra_refs(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+    doc_root: &str,
+    page_xml_path: &str,
+) -> Vec<(String, Vec<u8>)> {
+    // 已由主流程单独签的文件，以及签名自身产物（自签无意义、且会循环依赖）
+    let skip: std::collections::HashSet<String> = [
+        format!("{}/Document.xml", doc_root),
+        page_xml_path.to_string(),
+    ]
+    .into_iter()
+    .collect();
+
+    let mut refs: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for (path, data) in files.iter() {
+        if skip.contains(path) {
+            continue;
+        }
+        // 签名目录（Sign_N/*）不进摘要：`SignedValue.dat` 是签名值本身，
+        // `Signature.xml` 正在构建中，`Seal.esl` 的公钥证书已随 SES 内嵌。
+        // 把它们列进 References 会形成自引用，且标准也只要求保护文档内容。
+        if path.contains("/Signs/") || path.starts_with("Signs/") {
+            continue;
+        }
+        // 包外结构文件不进摘要：`OFD.xml` 的 `<Signatures>` 是在签名**之后**才写入的，
+        // 签它会导致「先签后写」自相矛盾；标准也把 OFD.xml 排除在保护外。
+        if path == "OFD.xml" {
+            continue;
+        }
+
+        refs.push((format!("/{}", path), crypto::sm3_hash(data)));
+    }
+
+    // 顺序稳定，便于复现与比对
+    refs.sort_by(|a, b| a.0.cmp(&b.0));
+    refs
 }
 
 /// 生成一个 `<Annot Type="Stamp">` 片段
@@ -962,46 +1393,56 @@ fn write_page_annotations(
     Ok(())
 }
 
-/// 构建签章描述 XML (Sign_N.xml)
-
+/// 构建签名描述文件（Sign_N.xml）—— GB/T 33190-2016 第 18.2 章
 ///
-/// `page_xml_path` 是 Document.xml 里 `BaseLoc` 解析出的**真实**页文件路径，
-/// `page_id` 是该页的 `ID`（OFD 从 1 开始）。原先这里写死
-/// `{doc_root}/Pages/Page_{page_index}/Content.xml` 并用 0-based 下标填 `PageRef`，
-/// 在扁平式布局（`Pages/Page_1.xml`）或上来 ID 不从 1 起的文件上全部错位。
+/// `Sign_N.xml` 的根节点是 **`<ofd:Signature>`**（单数），不是 `<ofd:Signatures>`。
+/// 后者是 `Signatures.xml`（签名列表）的根节点，两者是不同文件。
+///
+/// # 参数
+/// - `sign_id`: 签名标识，如 `s0`。**必须与 `Signatures.xml` 里
+///   `<Signature ID="...">` 的值完全相同** —— `GM/T 0099-2020` 表 B.1
+///   明确要求「`ID` 应与指向文件中根节点标识一致」。福昕按列表遍历签名时，
+///   会拿列表里的 `ID` 去比对描述文件根节点的 `ID`，对不上就判定这条签名
+///   记录无效、直接忽略 —— 表现就是「左侧连『管理数字签名』入口都不出现」。
+///   早期版本根节点完全没写 `ID`，正是第三节「第三方不认签名」的原因之一。
+/// - `doc_root`: 文档根目录名（如 `Doc_0`），用于拼包内绝对路径
+/// - `stamp_annot_id`: **页面注释的 `Annot@ID`**。标准表69 要求
+///   `StampAnnot@ID` 就是被引用注释的 ID，用来关联「签名 → 外观」。
+///   早些版本这里自造 `stamp-000` 串，与注释 ID 对不上，阅读器找不到外观。
+/// - `page_id`: 页的 `ID`（OFD 从 1 开始），直接填 `StampAnnot@PageRef`
 fn build_sign_xml(
+    doc_root: &str,
     sign_dir: &str,
     page_xml_path: &str,
     page_id: u32,
+    stamp_annot_id: u32,
     seal: &PlacedSeal,
-    sign_index: usize,
     doc_xml_hash: &[u8],
     page_xml_hash: &[u8],
+    extra_refs: &[(String, Vec<u8>)],
     ses_params: &ses::SesParams,
+    sign_id: &str,
 ) -> String {
     let doc_xml_hash_b64 = BASE64.encode(doc_xml_hash);
     let page_xml_hash_b64 = BASE64.encode(page_xml_hash);
 
+    // 签名时间格式：标准表67 示例是 `20240229124528`（14 位，无分隔无时区）。
+    // 旧实现写 `2026-07-10T16:30:00+08:00`（ISO 8601 带换行时区），
+    // 部分阅读器按 xsd:string 直接比较/解析会失配。
     let sign_time = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+08:00",
+        "{:04}{:02}{:02}{:02}{:02}{:02}",
         ses_params.sign_time.0, ses_params.sign_time.1, ses_params.sign_time.2,
         ses_params.sign_time.3, ses_params.sign_time.4, ses_params.sign_time.5
     );
 
-    // 签名文件内部引用一律用**相对本文件所在目录**的路径（GB/T 33190-2016）。
-    // Sign_N.xml 位于 {doc_root}/Signs/Sign_N/ 下，所以：
-    //   · Seal.esl        → "Seal.esl"
-    //   · SignedValue.dat → "SignedValue.dat"
-    //   · Document.xml    → "../../Document.xml"
-    //   · 页文件          → "../../Pages/Page_1.xml"（按真实 BaseLoc 换算）
-    // 原先 doc_root 写的是包内绝对路径，严格按规范应相对化；两种写法多数阅读器都容忍，
-    // 但相对路径才是规范写法，也更不容易被"整目录换位置"弄坏。
-    let _ = sign_dir; // 仅用于语义说明，路径已改为相对
-    let doc_xml_ref = "../../Document.xml";
-    let page_rel = to_relative_from_sign_dir(page_xml_path);
-
-    let signed_value_path = "SignedValue.dat";
-    let seal_esl_path = "Seal.esl";
+    // ## FileRef 必须用**包内绝对路径**（以 `/` 开头）
+    //
+    // 标准表68 明确写「指向包内的文件，使用绝对路径」，示例也是 `/Doc_0/Document.xml`。
+    // 旧实现写 `../../Document.xml` 相对路径 —— 多数阅读器容忍，但严格实现会拒。
+    let doc_xml_ref = format!("/{}/Document.xml", doc_root);
+    let page_rel = format!("/{}", page_xml_path.trim_start_matches('/'));
+    let signed_value_path = format!("/{}/SignedValue.dat", sign_dir);
+    let seal_esl_path = format!("/{}/Seal.esl", sign_dir);
 
     // 坐标转换: pt → mm
     //
@@ -1015,42 +1456,68 @@ fn build_sign_xml(
 
     let signature_method = ses_params.algorithm.signature_oid();
 
+    // ## 追加额外保护项（P0-4c）
+    //
+    // 只签 `Document.xml` + 单页 `Content.xml` 是**不够的**：章的外观挂在页
+    // `Annotation.xml` 上、图片挂在 `DocumentRes.xml`，这些都不在被签范围内，
+    // 意味着「把章挪到别处 / 换张图」这类篡改在摘要层面查不出来。
+    //
+    // `GB/T 33190` 允许一个 `<References>` 下写任意多个 `<Reference>`，
+    // 每个一条 `FileRef + CheckValue`。这里把「影响外观与结构」的文件全列进去。
+    let mut extra_refs_xml = String::new();
+    for (path, hash) in extra_refs {
+        extra_refs_xml.push_str(&format!(
+            "      <ofd:Reference FileRef=\"{}\">\n        <ofd:CheckValue>{}</ofd:CheckValue>\n      </ofd:Reference>\n",
+            path,
+            BASE64.encode(hash)
+        ));
+    }
+
+    // ## StampAnnot 的 PageRef / Boundary / ID 都是**属性**，不是子元素
+    //
+    // 标准表69：`<StampAnnot ID PageRef Boundary Clip>`。
+    // 旧实现写成 `<ofd:PageRef PageRef="1"/>` + `<ofd:Boundary x y w h/>` 两个子元素，
+    // 完全不是标准结构 —— 阅读器读 `StampAnnot@PageRef` 取到空，外观直接丢失。
+    //
+    // Boundary 是 ST_Box = "x y w h"，空格分隔四个数。
+    //
+    // 精度必须与页面注释的 `Appearance@Boundary` **一致**（那边是 `.3`）。
+    // 同一个框在两处写出 `94.06` 和 `94.065`，严格实现会判定
+    // 「签名声明的落章区域 ≠ 实际外观区域」，进而认为外观被篡改。
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<ofd:Signatures xmlns:ofd="{ns}">
-  <ofd:Signature ID="s{idx}" Type="Seal">
-    <ofd:SignedData>
-      <ofd:Provider ProviderName="DianJu WASM Seal Engine" Version="1.0"/>
-      <ofd:SignatureMethod Algorithm="{method}"/>
-      <ofd:SignatureDateTime>{time}</ofd:SignatureDateTime>
-      <ofd:References>
-        <ofd:Ref ID="r1" Type="OFD" FileRef="{doc_ref}">
-          <ofd:CheckValue>{doc_hash}</ofd:CheckValue>
-        </ofd:Ref>
-        <ofd:Ref ID="r2" Type="OFD" FileRef="{page_ref}">
-          <ofd:CheckValue>{page_hash}</ofd:CheckValue>
-        </ofd:Ref>
-      </ofd:References>
-      <ofd:StampAnnot ID="stamp-{idx:03}">
-        <ofd:PageRef PageRef="{page}"/>
-        <ofd:Boundary x="{x:.2}" y="{y:.2}" w="{w:.2}" h="{h:.2}"/>
-      </ofd:StampAnnot>
-    </ofd:SignedData>
-    <ofd:SignedValue FileRef="{sv_path}"/>
+<ofd:Signature xmlns:ofd="{ns}" ID="{id}">
+  <ofd:SignedInfo>
+    <ofd:Provider ProviderName="DianJu WASM Seal Engine" Company="DianJu" Version="1.0"/>
+    <ofd:SignatureMethod>{method}</ofd:SignatureMethod>
+    <ofd:SignatureDateTime>{time}</ofd:SignatureDateTime>
+    <ofd:References CheckMethod="{check}">
+      <ofd:Reference FileRef="{doc_ref}">
+        <ofd:CheckValue>{doc_hash}</ofd:CheckValue>
+      </ofd:Reference>
+      <ofd:Reference FileRef="{page_ref}">
+        <ofd:CheckValue>{page_hash}</ofd:CheckValue>
+      </ofd:Reference>
+{extra_refs}    </ofd:References>
+    <ofd:StampAnnot ID="{annot_id}" PageRef="{page}" Boundary="{x:.3} {y:.3} {w:.3} {h:.3}"/>
     <ofd:Seal>
-      <ofd:SealObj Type="OFD" BaseLoc="{seal_path}"/>
+      <ofd:BaseLoc>{seal_path}</ofd:BaseLoc>
     </ofd:Seal>
-  </ofd:Signature>
-</ofd:Signatures>
+  </ofd:SignedInfo>
+  <ofd:SignedValue>{sv_path}</ofd:SignedValue>
+</ofd:Signature>
 "#,
         ns = OFD_NS,
-        idx = sign_index,
+        id = sign_id,
         method = signature_method,
         time = sign_time,
+        check = OID_SM3,
         doc_ref = doc_xml_ref,
         doc_hash = doc_xml_hash_b64,
         page_ref = page_rel,
         page_hash = page_xml_hash_b64,
+        extra_refs = extra_refs_xml,
+        annot_id = stamp_annot_id,
         page = page_id,
         x = x_mm, y = y_mm, w = w_mm, h = h_mm,
         sv_path = signed_value_path,
@@ -1058,84 +1525,286 @@ fn build_sign_xml(
     )
 }
 
-/// 把包内绝对路径（如 `Doc_0/Pages/Page_1.xml`）换算成
-/// 「相对 `Doc_0/Signs/Sign_N/`」的路径（如 `../../Pages/Page_1.xml`）
-fn to_relative_from_sign_dir(abs_path: &str) -> String {
-    // 去掉最外层的 doc_root（形如 "Doc_0"）后，剩下 "Pages/Page_1.xml"
-    let rest = match abs_path.find('/') {
-        Some(pos) => &abs_path[pos + 1..],
-        None => abs_path,
-    };
-    format!("../../{}", rest)
-}
-
-/// 更新 OFD.xml，在 `<DocBody>` 内追加/扩充 `<Signs>` 引用
+/// 从已有的 `Signs/Signatures.xml` 里解析出 `(sign_id, BaseLoc)` 列表
 ///
-/// **命名空间感知**：跟随原文件的写法决定用不用 `ofd:` 前缀。
-/// 原实现无条件插 `<ofd:Signs>`，遇到 `<OFD xmlns="http://ns.ofd.cn/ofd">`
-/// （默认命名空间、无 ofd 前缀声明）的文件会产出非法 XML。
-/// 返回 `None` 表示找不到 `<DocBody>`，调用方据此报错而不是硬塞。
-fn update_ofd_xml(ofd_xml: &str, new_sign_paths: &[String]) -> Option<String> {
-    // 判断原文件用的是前缀式还是默认命名空间
-    //   · 前缀式：<ofd:OFD ...>          → 我们也用 ofd:
-    //   · 默认式：<OFD xmlns="...">       → 我们不加前缀
-    let use_prefix = ofd_xml.contains("<ofd:OFD") || ofd_xml.contains("<ofd:DocBody");
-    let (signs_open, signs_close, sign_id_tag) = if use_prefix {
-        ("<ofd:Signs>", "</ofd:Signs>", "ofd:SignID")
-    } else {
-        ("<Signs>", "</Signs>", "SignID")
-    };
+/// ## 为什么需要它
+///
+/// `Signatures.xml` 是「整个文档只有一份」的签名列表。本项目是「落一枚章
+/// 立即嵌一次」，每次嵌入都会**重写**这个文件。如果写的时候只包含本次新增
+/// 的签名，之前登记过的条目就会丢失 —— 包里 `Sign_N/` 文件都还在，但列表
+/// 里没它们，阅读器枚举时就看不到，那些章等于没有密码学签名保护。
+///
+/// 所以每次生成列表前，必须先把已有条目读进来，再追加本次新增的。
+///
+/// 解析刻意写得宽松：只按 `<Signature ... ID=".." ... BaseLoc="..">` 的
+/// 属性抓取，不依赖命名空间前缀（`ofd:Signature` 和 `Signature` 都认）。
+fn parse_signatures_list(xml: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
 
-    // 缩进：Signs 在 DocBody 内一层（4 空格），SignID 再进一层（6 空格）
-    let ids: String = new_sign_paths
-        .iter()
-        .map(|p| format!("      <{}>{}</{}>\n", sign_id_tag, p, sign_id_tag))
-        .collect();
+    while let Some(lt_rel) = xml[pos..].find('<') {
+        let lt = pos + lt_rel;
+        // 快速跳过注释与结束标签
+        if xml[lt..].starts_with("<!--") {
+            match xml[lt..].find("-->") {
+                Some(e) => { pos = lt + e + 3; continue; }
+                None => break,
+            }
+        }
+        let gt = match xml[lt..].find('>') {
+            Some(g) => lt + g,
+            None => break,
+        };
+        let tag_text = &xml[lt + 1..gt];
+        // 只看开标签且本地名为 Signature（排除 Signatures / SignatureMethod 等）
+        let local = tag_text
+            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        let local_name = local.rsplit(':').next().unwrap_or(local);
 
-    // 情形 A：已有 <Signs>，把新 SignID 追加到它内部
-    if let Some(pos) = ofd_xml.find(signs_close) {
-        // 找到 <Signs ...> 开标签的结束位置（可能是 <Signs> 或 <Signs 属性...>）
-        let open_forms = [signs_open, "<ofd:Signs ", "<Signs "];
-        let mut insert_at = pos;
-        for f in open_forms {
-            if let Some(op) = ofd_xml.find(f) {
-                let after = op + f.len();
-                if after <= pos {
-                    let seg = &ofd_xml[after..pos];
-                    let close_of_tag = seg.find('>').map(|i| after + i + 1).unwrap_or(after);
-                    insert_at = close_of_tag.min(pos);
-                    break;
+        if local_name == "Signature" && !tag_text.starts_with('/') {
+            let id = extract_xml_attr(tag_text, "ID");
+            let base_loc = extract_xml_attr(tag_text, "BaseLoc");
+            if let (Some(id), Some(loc)) = (id, base_loc) {
+                // 去重：同 ID 只保留一条（幂等重签的场景）
+                if !out.iter().any(|(x, _)| *x == id) {
+                    out.push((id, loc));
                 }
             }
         }
-        let mut out = String::with_capacity(ofd_xml.len() + ids.len());
-        out.push_str(&ofd_xml[..insert_at]);
-        if !out.ends_with('\n') && !ofd_xml[..insert_at].trim_end().ends_with('>') {
-            out.push('\n');
+        pos = gt + 1;
+    }
+    out
+}
+
+/// 从一段「标签内文本」里取属性值（`attr="value"` 或 `attr='value'`）
+///
+/// 要求属性名前必须是空白，避免 `XID=".."` 误匹配 `ID=".."`。
+fn extract_xml_attr(tag_text: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{}={}", attr, quote);
+        let mut search = 0usize;
+        while let Some(rel) = tag_text[search..].find(&pat) {
+            let at = search + rel;
+            // 前一字符必须是空白（或正好在开头）
+            let prev_ok = at == 0
+                || tag_text[..at]
+                    .chars()
+                    .next_back()
+                    .map(|c| c.is_whitespace())
+                    .unwrap_or(false);
+            if prev_ok {
+                let vstart = at + pat.len();
+                if let Some(vend_rel) = tag_text[vstart..].find(quote) {
+                    return Some(tag_text[vstart..vstart + vend_rel].to_string());
+                }
+            }
+            search = at + pat.len();
         }
-        // 保证换行后接条目
-        if ofd_xml[..insert_at].ends_with('>') {
-            out.push('\n');
-        }
-        out.push_str(&ids);
-        out.push_str("    ");
-        out.push_str(&ofd_xml[insert_at..]);
+    }
+    None
+}
+
+/// 构建签名列表文件（`Signs/Signatures.xml`）—— GB/T 33190-2016 第 18.1 章
+///
+/// 整个文档只有**一份**，登记所有 `Sign_N.xml` 的入口。
+/// `OFD.xml` 的 `DocBody` 下用 `<ofd:Signatures>` 指向它。
+///
+/// ```xml
+/// <ofd:Signatures xmlns:ofd="http://www.ofdspec.org/2016">
+///   <ofd:Signature ID="s1" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_0/Sign_0.xml"/>
+///   <ofd:MaxSignId>s1</ofd:MaxSignId>
+/// </ofd:Signatures>
+/// ```
+///
+/// 旧实现完全没有这个文件，只写了 `<Signs><SignID>` —— 标准表3 里
+/// `DocBody` 的子元素是 `DocInfo / DocRoot / Versions / Signatures`，
+/// **没有 `Signs`**。没有签名列表，阅读器不知道有哪些签名，自然不显示。
+fn build_signatures_list_xml(sign_entries: &[(String, String)]) -> String {
+    // sign_entries: (sign_id, 包内绝对路径)
+    let mut body = String::new();
+    for (id, path) in sign_entries {
+        body.push_str(&format!(
+            "  <ofd:Signature ID=\"{}\" Type=\"Seal\" BaseLoc=\"{}\"/>\n",
+            id, path
+        ));
+    }
+    // `MaxSignId` 是「已用到的最大标识」，标准（表66）推荐 `sNNN` 从 1 开始。
+    //
+    // ⚠️ 必须按**数值**取最大，不能简单取列表末位：合并历史条目后列表顺序
+    // 是「旧的前、新的后」，看似末位最大，但一旦发生幂等重签（同 ID 去重后
+    // 位置不变）就会出现末位不是最大值的情况，届时下一枚章会取到已占用的 ID。
+    // 这里对 `s<数字>` 形式按数字比较，其他形式退化为字符串比较。
+    let max_id = sign_entries
+        .iter()
+        .map(|(id, _)| id.clone())
+        .max_by(|a, b| {
+            let na = a.strip_prefix('s').and_then(|x| x.parse::<u64>().ok());
+            let nb = b.strip_prefix('s').and_then(|x| x.parse::<u64>().ok());
+            match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                _ => a.cmp(b),
+            }
+        })
+        .unwrap_or_else(|| "s0".to_string());
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Signatures xmlns:ofd="{ns}">
+{body}  <ofd:MaxSignId>{max_id}</ofd:MaxSignId>
+</ofd:Signatures>
+"#,
+        ns = OFD_NS,
+        body = body,
+        max_id = max_id,
+    )
+}
+
+/// 更新 OFD.xml：在 `<DocBody>` 内写入 `<Signatures>` 指向签名列表文件
+///
+/// ## 标准依据（GB/T 33190-2016 表3 / 7.4）
+///
+/// `DocBody` 的子元素只有四个：`DocInfo`（必选）、`DocRoot`（必选）、
+/// `Versions`（可选）、`Signatures`（可选）。**没有 `Signs`**。
+///
+/// `Signatures` 是 `ST_Loc`，指向签名列表文件（如 `Doc_0/Signs/Signatures.xml`），
+/// 而不是像旧实现那样写 `<Signs><SignID>...</SignID></Signs>` 一堆条目。
+///
+/// ## 命名空间感知
+///
+/// 跟随原文件的写法决定用不用 `ofd:` 前缀 —— 原实现无条件插 `<ofd:Signs>`，
+/// 遇到 `<OFD xmlns="http://ns.ofd.cn/ofd">`（默认命名空间、未声明 ofd 前缀）的文件
+/// 会产出非法 XML（`unbound prefix`），阅读器一律拒绝解析。
+fn update_ofd_xml(ofd_xml: &str, signatures_list_path: &str) -> Option<String> {
+    let use_prefix = ofd_xml.contains("<ofd:OFD") || ofd_xml.contains("<ofd:DocBody");
+    let (tag, tag_close) = if use_prefix {
+        ("ofd:Signatures", "ofd:Signatures")
+    } else {
+        ("Signatures", "Signatures")
+    };
+
+    // ## ST_Loc 的前导 `/` 要跟随原文件的 `DocRoot` 写法
+    //
+    // 标准允许两种：`/Doc_0/Signs/Signatures.xml`（包内绝对）与
+    // `Doc_0/Signs/Signatures.xml`（相对包根）。同一份 OFD.xml 里
+    // `DocRoot` 不带 `/`、`Signatures` 带 `/` 虽然都合法，但风格割裂，
+    // 而且部分国产阅读器对 "带 `/`" 的 ST_Loc 解析有 bug。
+    // 直接对齐原文 DocRoot 的前导风格最稳。
+    let docroot_has_slash = ofd_xml.contains("<DocRoot>/") || ofd_xml.contains("<ofd:DocRoot>/");
+    let signatures_list_path: &str = if docroot_has_slash {
+        signatures_list_path
+    } else {
+        signatures_list_path.trim_start_matches('/')
+    };
+
+    // 情形 A：已有 <Signatures>（重复签署/幂等等场景确实会出现），替换其文本内容
+    //
+    // ## ⚠️ 这里曾有一个致命 off-by-one，导致「第二枚章必然失败」
+    //
+    // 旧写法把两种 token 塞进同一个循环：
+    //     let open_tokens = [format!("<{}>", tag), format!("<{} ", tag)];
+    //     ...
+    //     let after = op + tok.len();                                  // 已越过 '>'
+    //     let close_of_open = ofd_xml[after..].find('>')...            // 又找一次 '>'
+    //
+    // 第一个 token `<Signatures>` **本身已经带 `>`**，`op + tok.len()` 之后
+    // 指针已经在元素内容里了（本是 `Doc_0/Signs/Signatures.xml`），此时再
+    // `find('>')` 会一路越过内容、找到**结束标签 `</Signatures>` 的那个 `>`**。
+    // 于是 `close_of_open` 落在结束标签之后，接着从这里找 `</Signatures>`
+    // 必然返回 `None` → 整个函数返回 `None` → 调用处报
+    // 「无法在 OFD.xml 中定位 <DocBody>/<DocRoot> 以插入 <Signatures>」。
+    //
+    // 表现就是：**第一枚章正常**（此时 OFD.xml 还没有 `<Signatures>`，
+    // 走下面的情形 B 插入），**第二枚章必炸**（此时已经有 `<Signatures>`，
+    // 走本情形 A）。已用 `test/diag-two-seals.mjs` 在真实页面复现并定位。
+    //
+    // 正确做法：按 token 是否已包含 `>` 分别处理开标签的终点。
+    //
+    // 另外这两种 token 必须区分 `<Signature>` 与 `<Signatures>` —— 带空格的
+    // `<Signatures ` 不会误匹配 `<Signature `（后者没有 `s`），但为防将来
+    // 有人把 tag 改成 `Signature`，这里仍用「token 后必须是 `>` 或空白」的
+    // 语义来保证边界正确。
+    let end_tok = format!("</{}>", tag_close);
+    let open_pos: Option<usize> = ["<".to_string() + tag + ">", "<".to_string() + tag + " "]
+        .iter()
+        .filter_map(|tok| ofd_xml.find(tok.as_str()))
+        .min();
+
+    if let Some(op) = open_pos {
+        // 开标签的终点：只需找**这一个**标签自己的 '>'。
+        // `op` 是 `<` 的位置，其后第一次出现的 '>' 就是开标签的结束
+        // （属性值里理论上可能有 '>'，但 ST_Loc 路径不会，且 DocBody 的
+        //  `<Signatures>` 本就不带属性）。
+        let close_of_open = ofd_xml[op..].find('>').map(|i| op + i + 1)?;
+        // 从开标签之后找同名结束标签
+        let cl = ofd_xml[close_of_open..]
+            .find(end_tok.as_str())
+            .map(|i| close_of_open + i)?;
+        let mut out = String::with_capacity(ofd_xml.len() + 64);
+        out.push_str(&ofd_xml[..close_of_open]);
+        out.push_str(signatures_list_path);
+        out.push_str(&ofd_xml[cl..]);
         return Some(out);
     }
 
-    // 情形 B：没有 <Signs>，插到 DocBody 结束前
+    // 情形 B：没有 <Signatures>，插到 <DocRoot> 之后（保持标准元素顺序）
+    //
+    // 标准里 DocBody 的顺序是 DocInfo → DocRoot → Versions → Signatures。
+    // 插在 DocRoot 之后能兼容两种原文件（有 DocInfo 或没有）。
+    let new_elem = format!("<{tag}>{}</{tag}>", signatures_list_path);
+    let docroot_open = ["ofd:DocRoot", "DocRoot"]
+        .iter()
+        .find_map(|t| ofd_xml.find(&format!("<{}>", t)).map(|p| (p, t.to_string())));
+
+    if let Some((p, t)) = docroot_open {
+        // 定位 DocRoot 的结束标签
+        let end_tok = format!("</{}>", t);
+        let after_open = p + t.len() + 2;
+        if let Some(e) = ofd_xml[after_open..].find(end_tok.as_str()) {
+            // ⚠️ insert_at 必须正好落在 `</DocRoot>` 之后，**不能**把后面的
+            // 换行/缩进吃掉。原来的写法自己补 '\n' + "  "，而原文那里本来就
+            // 已有 `\r\n  `，结果拼出 `\n  \r\n  `（多一个空行 + 混合行尾）。
+            let insert_at = after_open + e + end_tok.len();
+
+            // 行尾风格跟随原文件：CRLF 文件别插 LF，否则缩进看着正常、
+            // 但严格比较/校验（含部分阅读器的空白敏感解析）会不一致。
+            let eol = if ofd_xml.contains("\r\n") { "\r\n" } else { "\n" };
+
+            // 缩进跟随 `<DocRoot>` 所在行的前导空白
+            let line_start = ofd_xml[..p].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let indent: String = ofd_xml[line_start..p]
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+
+            let mut out = String::with_capacity(ofd_xml.len() + new_elem.len() + 16);
+            out.push_str(&ofd_xml[..insert_at]);
+            // 若原文件是紧凑写法（`</DocRoot>` 后面紧跟 `</DocBody>` 且同在一行），
+            // 就跟着紧凑；否则另起一行、缩进对齐。
+            let tail_starts_newline = ofd_xml[insert_at..].starts_with('\n')
+                || ofd_xml[insert_at..].starts_with("\r\n");
+            if tail_starts_newline || !indent.is_empty() {
+                out.push_str(eol);
+                out.push_str(&indent);
+                out.push_str(&new_elem);
+            } else {
+                out.push_str(&new_elem);
+            }
+            out.push_str(&ofd_xml[insert_at..]);
+            return Some(out);
+        }
+    }
+
+    // 情形 C：连 DocRoot 都没有（畸形文件），退到最后插在 </DocBody> 前
     let docbody_close = if use_prefix { "</ofd:DocBody>" } else { "</DocBody>" };
     let pos = ofd_xml.find(docbody_close)?;
-
-    // 定位 DocBody 开标签之后（跳过 DocRoot 等子元素）
-    let mut out = String::with_capacity(ofd_xml.len() + ids.len() + 64);
+    let mut out = String::with_capacity(ofd_xml.len() + new_elem.len() + 16);
     out.push_str(&ofd_xml[..pos]);
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&format!("    {}\n", signs_open));
-    out.push_str(&ids);
-    out.push_str(&format!("    {}\n  ", signs_close));
+    out.push_str(&format!("    {}\n  ", new_elem));
     out.push_str(&ofd_xml[pos..]);
     Some(out)
 }
@@ -1191,14 +1860,252 @@ mod tests {
         let page_hash = crypto::sm3_hash(b"<Page/>");
 
         let xml = build_sign_xml(
-            "Doc_0/Signs/Sign_0", "Doc_0", &seal, 0,
-            &doc_hash, &page_hash, &params
+            "Doc_0",
+            "Doc_0/Signs/Sign_0",
+            "Doc_0/Pages/Page_1.xml",
+            1,
+            1003,
+            &seal,
+            &doc_hash,
+            &page_hash,
+            &[],
+            &params,
+            "s0",
         );
 
-        assert!(xml.contains("ofd:Signatures"));
-        assert!(xml.contains("ofd:Signature"));
-        assert!(xml.contains("Seal.esl"));
-        assert!(xml.contains("SignedValue.dat"));
-        assert!(xml.contains("StampAnnot"));
+        // ## 根节点必须是单数 <ofd:Signature>
+        //
+        // 旧实现根节点写 <ofd:Signatures>（复数）+ 中间套一层 <ofd:SignedData>，
+        // 与标准第 18.2 章完全不符 —— 阅读器拒绝解析，签名列表里看不到。
+        assert!(xml.contains("<ofd:Signature "), "根节点应为 <ofd:Signature>: {xml}");
+        assert!(!xml.contains("<ofd:Signatures"), "Sign_N.xml 不得用复数根节点: {xml}");
+        assert!(!xml.contains("SignedData"), "标准无 SignedData 中间层: {xml}");
+
+        // ## 根节点必须带 ID，且与签名列表里的 Signature@ID 一致
+        //
+        // GM/T 0099 表 B.1：「ID … 应与指向文件中根节点标识一致」。
+        // 缺这个属性时福昕比对不上 → 判定签名无效 → 左侧不出现「管理数字签名」。
+        assert!(
+            xml.contains(r#"<ofd:Signature xmlns:ofd="http://www.ofdspec.org/2016" ID="s0">"#),
+            "根节点必须带 ID 属性且值正确: {xml}"
+        );
+
+        // ## SignedInfo 必须原名
+        assert!(xml.contains("<ofd:SignedInfo>"), "缺 <ofd:SignedInfo>: {xml}");
+
+        // ## SignatureMethod 是**元素文本**，不是 Algorithm 属性
+        assert!(
+            xml.contains("<ofd:SignatureMethod>"),
+            "SignatureMethod 应为元素文本（旧实现用 Algorithm 属性）: {xml}"
+        );
+        assert!(
+            !xml.contains("SignatureMethod Algorithm="),
+            "SignatureMethod 不得写成属性: {xml}"
+        );
+
+        // ## SignatureDateTime 是 14 位无分隔
+        let dt_ok = xml
+            .split("<ofd:SignatureDateTime>")
+            .nth(1)
+            .and_then(|s| s.split("</ofd:SignatureDateTime>").next())
+            .map(|s| s.len() == 14 && s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
+        assert!(dt_ok, "SignatureDateTime 应为 14 位数字: {xml}");
+        assert!(!xml.contains('T'), "SignatureDateTime 不得带 ISO 8601 的 'T': {xml}");
+
+        // ## References 必须带 CheckMethod（SM3 OID）
+        assert!(
+            xml.contains(r#"CheckMethod="1.2.156.10197.1.401""#),
+            "References 缺 CheckMethod=SM3: {xml}"
+        );
+        // 子节点是 <ofd:Reference FileRef>，不是 <ofd:Ref ID Type FileRef>
+        assert!(xml.contains("<ofd:Reference FileRef="), "应为 <ofd:Reference FileRef>: {xml}");
+        assert!(!xml.contains("<ofd:Ref "), "不得用旧的 <ofd:Ref ID Type>: {xml}");
+
+        // ## FileRef 用包内绝对路径
+        assert!(
+            xml.contains(r#"FileRef="/Doc_0/Document.xml""#),
+            "FileRef 应为包内绝对路径: {xml}"
+        );
+        assert!(
+            xml.contains(r#"FileRef="/Doc_0/Pages/Page_1.xml""#),
+            "页 FileRef 应为包内绝对路径: {xml}"
+        );
+        assert!(!xml.contains("../"), "FileRef 不得用相对路径: {xml}");
+
+        // ## StampAnnot 的三个值都是**属性**
+        assert!(
+            xml.contains(r#"<ofd:StampAnnot ID="1003" PageRef="1" Boundary=""#),
+            "StampAnnot 应为 ID/PageRef/Boundary 属性形式: {xml}"
+        );
+        assert!(
+            !xml.contains("<ofd:PageRef") && !xml.contains("<ofd:Boundary"),
+            "PageRef/Boundary 不得写成子元素: {xml}"
+        );
+
+        // ## Seal 下是 <ofd:BaseLoc>，且位于 SignedInfo 内
+        assert!(xml.contains("<ofd:Seal>"), "缺 <ofd:Seal>: {xml}");
+        assert!(xml.contains("<ofd:BaseLoc>"), "Seal 子元素应为 BaseLoc: {xml}");
+        assert!(!xml.contains("SealObj"), "不得用旧的 <ofd:SealObj BaseLoc=>: {xml}");
+        let seal_pos = xml.find("<ofd:Seal>").unwrap();
+        let signed_info_end = xml.find("</ofd:SignedInfo>").unwrap();
+        assert!(
+            seal_pos < signed_info_end,
+            "Seal 必须在 SignedInfo 内（旧实现放在 SignedData 外）: {xml}"
+        );
+
+        // ## SignedValue 是**元素文本**
+        assert!(
+            xml.contains("<ofd:SignedValue>/Doc_0/Signs/Sign_0/SignedValue.dat</ofd:SignedValue>"),
+            "SignedValue 应为元素文本: {xml}"
+        );
+        assert!(xml.contains("Seal.esl"), "缺 Seal.esl 引用: {xml}");
+    }
+
+    /// `Signatures.xml`：签名列表文件（GB/T 33190-2016 第 18.1 章）
+    #[test]
+    fn test_build_signatures_list_xml() {
+        let entries = vec![
+            ("s1".to_string(), "/Doc_0/Signs/Sign_0/Sign_0.xml".to_string()),
+            ("s2".to_string(), "/Doc_0/Signs/Sign_1/Sign_1.xml".to_string()),
+        ];
+        let xml = build_signatures_list_xml(&entries);
+
+        // 根节点是复数 <ofd:Signatures>
+        assert!(xml.contains("<ofd:Signatures "), "根节点应为 <ofd:Signatures>: {xml}");
+        // 每个签名一条 <ofd:Signature ID Type BaseLoc/>
+        assert!(
+            xml.contains(r#"<ofd:Signature ID="s1" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_0/Sign_0.xml"/>"#),
+            "签名条目结构不符: {xml}"
+        );
+        assert!(
+            xml.contains(r#"<ofd:Signature ID="s2" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_1/Sign_1.xml"/>"#),
+            "签名条目结构不符: {xml}"
+        );
+        // MaxSignId 取最后一个
+        assert!(xml.contains("<ofd:MaxSignId>s2</ofd:MaxSignId>"), "MaxSignId 不符: {xml}");
+    }
+
+    /// `OFD.xml` 的 `<DocBody>` 必须写 `<Signatures>`（ST_Loc），不是 `<Signs>`
+    #[test]
+    fn test_update_ofd_xml() {
+        // 前缀命名空间写法，DocRoot 带前导 `/`
+        let src = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0">
+  <ofd:DocBody>
+    <ofd:DocInfo><ofd:DocID>abc</ofd:DocID></ofd:DocInfo>
+    <ofd:DocRoot>/Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#;
+        let out = update_ofd_xml(src, "/Doc_0/Signs/Signatures.xml").unwrap();
+        assert!(
+            out.contains("<ofd:Signatures>/Doc_0/Signs/Signatures.xml</ofd:Signatures>"),
+            "应插入 <ofd:Signatures> 指向列表文件: {out}"
+        );
+        assert!(!out.contains("<Signs>"), "不得写旧的 <Signs>: {out}");
+        // 插在 DocRoot 之后
+        let docroot = out.find("</ofd:DocRoot>").unwrap();
+        let sigs = out.find("<ofd:Signatures>").unwrap();
+        assert!(docroot < sigs, "Signatures 应在 DocRoot 之后: {out}");
+
+        // 默认命名空间写法：不得产出未声明的 ofd 前缀
+        let src2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<OFD xmlns="http://ns.ofd.cn/ofd" Version="1.0">
+  <DocBody>
+    <DocRoot>Doc_0/Document.xml</DocRoot>
+  </DocBody>
+</OFD>"#;
+        let out2 = update_ofd_xml(src2, "/Doc_0/Signs/Signatures.xml").unwrap();
+        // DocRoot 不带 `/` → Signatures 也跟着不带（风格一致）
+        assert!(
+            out2.contains("<Signatures>Doc_0/Signs/Signatures.xml</Signatures>"),
+            "DocRoot 无前导 / 时 Signatures 也应无前导 /: {out2}"
+        );
+        assert!(
+            !out2.contains("<ofd:"),
+            "默认命名空间文件不得出现未声明的 ofd 前缀（unbound prefix）: {out2}"
+        );
+        // 不得引入多余空行（旧实现拼出 `\n  \r\n  `）
+        assert!(
+            !out2.contains("\n  \n") && !out2.contains("\n  \r\n"),
+            "不得残留空白行: {out2:?}"
+        );
+    }
+
+    /// 连续两次签署：第二次必须命中「情形 A」并成功替换，不得返回 None
+    ///
+    /// ## 这是「第二枚章必然失败」的回归防线
+    ///
+    /// 旧实现在情形 A 里对已经带 `>` 的 token `<Signatures>` 又找一次 `>`，
+    /// 指针越过元素内容落到结束标签之后，`find("</Signatures>")` 恒为 None，
+    /// 于是盖第二枚章必报「无法在 OFD.xml 中定位 <DocBody>/<DocRoot>」。
+    ///
+    /// 本用例把「第一次签署后的 OFD.xml」当作输入再跑一次，正是当时炸掉的场景。
+    #[test]
+    fn test_update_ofd_xml_repeated() {
+        // ── 前缀命名空间，连续两次 ──
+        let src = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0">
+  <ofd:DocBody>
+    <ofd:DocRoot>/Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#;
+        let first = update_ofd_xml(src, "/Doc_0/Signs/Signatures.xml")
+            .expect("第一次签署应成功（情形 B 插入）");
+        let second = update_ofd_xml(&first, "/Doc_0/Signs/Signatures.xml")
+            .expect("第二次签署必须成功（情形 A 替换）—— 这就是过去炸掉的地方");
+
+        // 内容正确
+        assert!(
+            second.contains("<ofd:Signatures>/Doc_0/Signs/Signatures.xml</ofd:Signatures>"),
+            "第二次后 <Signatures> 内容应正确: {second}"
+        );
+        // 幂等：不得出现两个 <Signatures>
+        assert_eq!(
+            second.matches("<ofd:Signatures>").count(),
+            1,
+            "只应有一个 <Signatures>，不得重复插入: {second}"
+        );
+        assert_eq!(
+            second.matches("</ofd:Signatures>").count(),
+            1,
+            "只应有一个 </ofd:Signatures>: {second}"
+        );
+
+        // ── 默认命名空间（sample.ofd 的真实形态），连续两次 ──
+        let src2 = r#"<?xml version='1.0' encoding='UTF-8'?>
+<OFD xmlns="http://ns.ofd.cn/ofd" Version="1.1">
+  <DocBody DocName="Doc_0">
+    <DocRoot>Doc_0/Document.xml</DocRoot>
+  </DocBody>
+</OFD>"#;
+        let f1 = update_ofd_xml(src2, "/Doc_0/Signs/Signatures.xml")
+            .expect("默认命名空间第一次应成功");
+        let f2 = update_ofd_xml(&f1, "/Doc_0/Signs/Signatures.xml")
+            .expect("默认命名空间第二次也必须成功");
+        assert!(
+            f2.contains("<Signatures>Doc_0/Signs/Signatures.xml</Signatures>"),
+            "第二次后内容应正确: {f2}"
+        );
+        assert_eq!(f2.matches("<Signatures>").count(), 1, "不得重复插入: {f2}");
+    }
+
+    /// CRLF 文件里插入的元素必须用 CRLF，不能混入 LF
+    #[test]
+    fn test_update_ofd_xml_crlf() {
+        let src = "<?xml version='1.0' encoding='UTF-8'?>\r\n\
+<OFD xmlns=\"http://ns.ofd.cn/ofd\" Version=\"1.1\">\r\n\
+  <DocBody DocName=\"Doc_0\">\r\n\
+    <DocRoot>Doc_0/Document.xml</DocRoot>\r\n\
+  </DocBody>\r\n\
+</OFD>";
+        let out = update_ofd_xml(src, "/Doc_0/Signs/Signatures.xml").unwrap();
+        // 除了被插入的那一行，不应该出现裸 LF（\r\n 之外）
+        let bare_lf = out.matches('\n').count() - out.matches("\r\n").count();
+        assert_eq!(bare_lf, 0, "CRLF 文件不得混入裸 LF: {out:?}");
+        assert!(
+            out.contains("    <Signatures>Doc_0/Signs/Signatures.xml</Signatures>\r\n"),
+            "缩进应 4 空格、行尾应 CRLF: {out:?}"
+        );
     }
 }

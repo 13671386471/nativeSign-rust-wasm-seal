@@ -1114,6 +1114,26 @@
       // 暴露原始 wasm 模块，供诊断/测试调用未进 bridge 的底层接口
       // （如 get_sm2_pubkey 校验注入证书是否生效）
       window.__wasmModule = wasmModule;
+
+      // ── 注入当前时间，供 SES/PKCS#7 写真实的签名时间 ──
+      //
+      // 历史 Bug：过去没人调这个接口，于是所有产物的签名时间都被写成
+      // Rust 侧的固定回退值 2026-07-10 16:30:00。签署时间比真实时间早
+      // 好几个月，验签器做「签名时间是否合理」检查时会异常，福昕甚至
+      // 因此不认签名。
+      //
+      // 现在 Rust 侧已加 js_sys::Date::now() 兜底（见 ses.rs
+      // current_time_tuple），这里再显式调一次，双保险：
+      //   · 兜底保证「前端漏调也不会错」
+      //   · 显式调用保证「时区/时钟以浏览器为准」
+      // 每次落章前都会重刷一次，避免长时间挂着的页面时间漂移。
+      if (typeof wasmModule.set_current_time === 'function') {
+        wasmModule.set_current_time(Date.now());
+        console.log('[boot] 已注入当前时间:', new Date().toISOString());
+      } else {
+        console.warn('[boot] set_current_time 未导出，签名时间将走 Rust 时钟兜底');
+      }
+
       window._wasmReady = true;
       console.log('[boot] OFD_Plugin API 就绪');
 
@@ -2284,6 +2304,16 @@
     try {
       var obj = JSON.parse(param || '{}');
       var p = plugin();
+
+      // 每次落章前刷新签名时间 —— 页面可能已经开了很久，
+      // 用启动时注入的时间会让签名时间与真实签署时刻产生漂移。
+      // （Rust 侧有 js_sys::Date::now() 兜底，这里只是让来源更贴近浏览器本地时钟）
+      try {
+        if (window.__wasmModule && typeof window.__wasmModule.set_current_time === 'function') {
+          window.__wasmModule.set_current_time(Date.now());
+        }
+      } catch (timeErr) { /* 时间注入失败不影响签署，Rust 侧会兜底 */ }
+
       var page = (obj.pageindex !== undefined && obj.pageindex !== null)
         ? obj.pageindex : (S.currentPage || 0);
 

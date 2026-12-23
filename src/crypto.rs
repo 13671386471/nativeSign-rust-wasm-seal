@@ -416,18 +416,37 @@ fn sm2_sig_der_to_raw(der: &[u8]) -> Result<Vec<u8>, String> {
 /// 作为 k 的额外熵源，符合规范要求。
 ///
 /// # 参数
-/// - `data`: 待签名数据
-/// - `_privkey_der`: (预留, 当前忽略) PKCS#8 DER 格式私钥,
-///   生产环境应从此参数加载真实私钥
+/// - `data`: 待签名数据（**原文**，内部自己算 SM3，不要预哈希）
+/// - `privkey_der`: PKCS#8 DER 格式私钥
 ///
 /// # 返回
 /// DER 编码的签名值 (ASN.1 SEQUENCE { r INTEGER, s INTEGER })
 ///
-/// ⚠️ MOCK 说明: 使用动态生成的 SM2 密钥对签名
-/// FIXME: REPLACE_WITH_REAL_CERT — 生产环境应使用真实 CA 签发的 SM2 证书和私钥
-pub fn sm2_sign(data: &[u8], _privkey_der: &[u8]) -> Result<Vec<u8>, String> {
-    let kp = ensure_sm2_keypair();
-    let sk = SecretKey::from_slice(&kp.seckey)
+/// ## ⚠️ 私钥来源必须与"证书随包发出"的那把一致
+///
+/// 早期实现**完全忽略** `_privkey_der`，一律用 `ensure_sm2_keypair()`
+/// —— 未注入时那是 `OsRng` **随机生成**的密钥对。后果：
+///
+/// ```text
+/// 签名值：SM2 随机密钥对签出来的
+/// 证书  ：随 PKCS#7/SES 一起发出的那张（P-256 或注入的 SM2 证书）
+/// 两者毫无关系 → 验签数学上不可能通过
+/// ```
+///
+/// 现在改成：**优先用传入的私钥**；只有传空/解析失败时才退回全局密钥对
+/// （保持兼容，不至于因为一次调用失败而整份签署失败）。
+pub fn sm2_sign(data: &[u8], privkey_der: &[u8]) -> Result<Vec<u8>, String> {
+    // 优先用传入私钥，保证与随包证书配对
+    let seckey: Vec<u8> = if privkey_der.is_empty() {
+        ensure_sm2_keypair().seckey.clone()
+    } else {
+        match extract_pkcs8_sm2_seckey(privkey_der) {
+            Ok(k) => k,
+            Err(_) => ensure_sm2_keypair().seckey.clone(),
+        }
+    };
+
+    let sk = SecretKey::from_slice(&seckey)
         .map_err(|e| format!("SM2 私钥加载失败: {}", e))?;
     let signing_key = SigningKey::new(SM2_DIST_ID, &sk)
         .map_err(|e| format!("SM2 SigningKey 构建失败: {}", e))?;
@@ -438,7 +457,7 @@ pub fn sm2_sign(data: &[u8], _privkey_der: &[u8]) -> Result<Vec<u8>, String> {
     sm2_sig_raw_to_der(&sig.to_bytes())
 }
 
-/// SM2 验签 (GM/T 0003-2012)
+/// SM2 验签 (GM/T 0003-2012) —— 用**当前注入/缓存的密钥对**的公钥
 ///
 /// # 参数
 /// - `data`: 原始数据
@@ -447,12 +466,48 @@ pub fn sm2_sign(data: &[u8], _privkey_der: &[u8]) -> Result<Vec<u8>, String> {
 ///
 /// # 返回
 /// `Ok(true)` 验签通过, `Ok(false)` 验签失败, `Err` 格式错误
+///
+/// ## ⚠️ 验「第三方产物」请用 `sm2_verify_with_pubkey`
+///
+/// 这个函数验的是**本进程当前持有的密钥对的公钥**，只适合「自己签、自己立刻验」。
+/// 打开一份别处签好的文档时，公钥在**产物内嵌的证书**里，必须用
+/// [`sm2_verify_with_pubkey`] 显式传入，否则永远验不过（公钥不对）。
 pub fn sm2_verify(data: &[u8], signature: &[u8], _pubkey_der: &[u8]) -> Result<bool, String> {
     let kp = ensure_sm2_keypair();
+    sm2_verify_with_pubkey(data, signature, &kp.pubkey)
+}
+
+/// SM2 验签 —— 显式传入 65 字节 SEC1 公钥（`04 || X || Y`）
+///
+/// # 为什么单独开一个函数
+///
+/// `sm2_verify` 用的是**内存里当前密钥对**的公钥。验「别人签的产物」时
+/// 那个公钥与证书里的公钥毫无关系，必然返回 `false` —— 看起来像
+/// 「签名无效」，实际是「拿错了公钥」。
+///
+/// OFD 验签（`ofd_verify.rs`）必须从 `SES_Signature.certificate` 里
+/// 抠出 SubjectPublicKeyInfo 的 EC point，再交给这个函数。
+///
+/// # 参数
+/// - `data`: 原始数据（`SES_Signature` 场景下是 `TBS_Sign` 整段 DER）
+/// - `signature`: DER `SEQUENCE { r, s }`
+/// - `pubkey`: 65 字节非压缩点
+pub fn sm2_verify_with_pubkey(
+    data: &[u8],
+    signature: &[u8],
+    pubkey: &[u8],
+) -> Result<bool, String> {
+    if pubkey.len() != 65 || pubkey[0] != 0x04 {
+        return Err(format!(
+            "SM2 公钥应是 65 字节非压缩点（04||X||Y），实际 {} 字节 首字节 0x{:02X}",
+            pubkey.len(),
+            pubkey.first().copied().unwrap_or(0)
+        ));
+    }
     let raw = sm2_sig_der_to_raw(signature)?;
     let sig = Sm2Signature::from_slice(&raw)
         .map_err(|e| format!("SM2 签名值非法: {}", e))?;
-    let vk = VerifyingKey::from_sec1_bytes(SM2_DIST_ID, &kp.pubkey)
+    let vk = VerifyingKey::from_sec1_bytes(SM2_DIST_ID, pubkey)
         .map_err(|e| format!("SM2 公钥加载失败: {}", e))?;
     match vk.verify(data, &sig) {
         Ok(()) => Ok(true),

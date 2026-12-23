@@ -58,6 +58,7 @@ mod font_embed;
 mod search_ui;
 mod seal_menu;
 mod pdf_verify;
+mod ofd_verify;
 mod trust;
 
 use wasm_bindgen::prelude::*;
@@ -399,39 +400,42 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
             let mut signed_seals: Vec<types::PlacedSeal> = Vec::new();
             for mut seal in seals {
                 if !seal.signed {
-                    // 构建 SES 参数
-                    let ses_params = ses::ses_params_from_seal_info(&seal.seal_info, algorithm);
-
-                    // 构建 MOCK SES_Signature（仅 OFD 需要；PDF detached 不用）
-                    let ses_sig_der = ses::build_mock_ses_signature(&ses_params, &doc_data);
-
-                    // 计算文档摘要
-                    let doc_hash = match algorithm {
-                        ses::SealAlgorithm::Sm2 => crypto::sm3_hash(&doc_data),
-                        ses::SealAlgorithm::Rsa => crypto::sha256(&doc_data),
-                    };
-
-                    // 构建 PKCS#7
+                    // ━━ 只有 PDF 需要在这里预生成签名值；OFD 在这里什么都不做 ━━
                     //
-                    // ⚠️ PDF 必须用 **detached** 版本：`/SubFilter adbe.pkcs7.detached`
-                    // 的语义是签名值与被签内容分离，容器里不能带 eContent，
-                    // 且 eContentType 必须是 id-data。否则验签器会拿 eContent
-                    // 当被签内容算摘要，与 messageDigest 不符 → 报「已被篡改」。
-                    let pkcs7_der = match doc_type {
-                        types::DocType::Pdf => pkcs7::build_detached_pkcs7(
+                    // OFD 的签名体系完全是另一套：`embed_seals_to_ofd` 自己会
+                    // 在 ZIP 里建 `Signs/Sign_N/{Signature.xml, Seal.esl,
+                    // SignedValue.dat}`，逐个文件算 SM3 写进 `References`，
+                    // 并把**裸 SES_Signature**（GB/T 38540 / GM/T 0031，不是
+                    // PKCS#7）写进 `SignedValue.dat`。它只读 `seal.seal_info`
+                    // 与落章坐标，**从不读 `seal.signature`**。
+                    //
+                    // 所以这里以前那段 `build_mock_pkcs7(...)` 算出来的 PKCS#7 ——
+                    // 用 `build_mock_ses_signature` 包一层再塞进 ContentInfo ——
+                    // 是一份**没人接收的中间产物**，而且有两处实质危害：
+                    //   1. `build_mock_ses_signature` 内部真跑了一次 SM2 签名
+                    //      （含随机 k 与预计算表），纯属白烧时间；落章主链路
+                    //      每枚章都要跑一遍。
+                    //   2. 它给 `seal.signature` 留下一个 PKCS#7，而 OFD 产物的
+                    //      真实签名值在 `SignedValue.dat` 里、结构是 SES。两者格式
+                    //      不同，任何后来者（含未来的自己）顺着 `signature` 字段
+                    //      去解析，都会误判成"OFD 签名是 PKCS#7"——P0-4 之前
+                    //      福昕认不出签章，根因正是这个误解已经落到产物里了。
+                    if matches!(doc_type, types::DocType::Pdf) {
+                        // ⚠️ PDF 必须用 **detached** 版本：`/SubFilter adbe.pkcs7.detached`
+                        // 的语义是签名值与被签内容分离，容器里不能带 eContent，
+                        // 且 eContentType 必须是 id-data。否则验签器会拿 eContent
+                        // 当被签内容算摘要，与 messageDigest 不符 → 报「已被篡改」。
+                        let ses_params = ses::ses_params_from_seal_info(&seal.seal_info, algorithm);
+                        let doc_hash = match algorithm {
+                            ses::SealAlgorithm::Sm2 => crypto::sm3_hash(&doc_data),
+                            ses::SealAlgorithm::Rsa => crypto::sha256(&doc_data),
+                        };
+                        seal.signature = Some(pkcs7::build_detached_pkcs7(
                             algorithm,
                             &doc_hash,
                             ses_params.sign_time,
-                        ),
-                        types::DocType::Ofd => pkcs7::build_mock_pkcs7(
-                            algorithm,
-                            &ses_sig_der,
-                            &doc_hash,
-                            ses_params.sign_time,
-                        ),
-                    };
-
-                    seal.signature = Some(pkcs7_der);
+                        ));
+                    }
                 }
                 signed_seals.push(seal);
             }
@@ -1607,6 +1611,18 @@ pub fn build_ses_signature(doc_data_base64: &str, algorithm: &str) -> String {
 }
 
 /// 构建 PKCS#7 SignedData (包含 SES_Signature) 并返回 base64
+///
+/// ⚠️ **不要把它的输出当作 OFD 的签名值。**
+///
+/// `GM/T 0099-2020` 7.2.2 规定：签名类型为电子签章（`Type="Seal"`）时，
+/// `SignedValue.dat` 的内容**必须**遵循 `GB/T 38540-2020`，即裸的
+/// `SES_Signature` 结构，**不能**是 PKCS#7 `ContentInfo`。福昕等第三方
+/// 阅读器正是按 SES 去解 `SignedValue.dat` 的，包了 PKCS#7 就解不出来，
+/// 表现为"左侧没有『管理数字签名』菜单"。
+///
+/// 这个函数保留只是为了兼容可能仍在使用旧接口的外部调用，OFD 签署链路
+/// （`ofd_sign::embed_seals_to_ofd`）早已改走 `ses::build_mock_ses_signature`
+/// 直出 SES，不再经过这里。
 #[wasm_bindgen]
 pub fn build_pkcs7_signature(doc_data_base64: &str, algorithm: &str) -> String {
     let algo = if algorithm == "rsa" {
@@ -1666,30 +1682,21 @@ pub async fn embed_signatures() -> Result<i32, JsValue> {
         let mut signed_seals: Vec<types::PlacedSeal> = Vec::new();
         for mut seal in seals {
             if !seal.signed {
-                let ses_params = ses::ses_params_from_seal_info(&seal.seal_info, algorithm);
-
-                let ses_sig_der = ses::build_mock_ses_signature(&ses_params, &doc_data);
-                let doc_hash = match algorithm {
-                    ses::SealAlgorithm::Sm2 => crypto::sm3_hash(&doc_data),
-                    ses::SealAlgorithm::Rsa => crypto::sha256(&doc_data),
-                };
-
-                // PDF 走 detached、OFD 走带 SES 内容的旧格式（同 save_to，理由见该处注释）
-                let pkcs7_der = match doc_type {
-                    types::DocType::Pdf => pkcs7::build_detached_pkcs7(
+                // 与 `save_to` 同一套判断：PDF 预生成 detached PKCS#7，
+                // OFD 交给 `embed_seals_to_ofd` 自己建 SES 签名体系。
+                // 详细理由（为何 OFD 分支必须**不**调 `build_mock_pkcs7`）见 `save_to`。
+                if matches!(doc_type, types::DocType::Pdf) {
+                    let ses_params = ses::ses_params_from_seal_info(&seal.seal_info, algorithm);
+                    let doc_hash = match algorithm {
+                        ses::SealAlgorithm::Sm2 => crypto::sm3_hash(&doc_data),
+                        ses::SealAlgorithm::Rsa => crypto::sha256(&doc_data),
+                    };
+                    seal.signature = Some(pkcs7::build_detached_pkcs7(
                         algorithm,
                         &doc_hash,
                         ses_params.sign_time,
-                    ),
-                    types::DocType::Ofd => pkcs7::build_mock_pkcs7(
-                        algorithm,
-                        &ses_sig_der,
-                        &doc_hash,
-                        ses_params.sign_time,
-                    ),
-                };
-
-                seal.signature = Some(pkcs7_der);
+                    ));
+                }
             }
             signed_seals.push(seal);
         }

@@ -1085,6 +1085,28 @@ impl DocumentEngine {
             None => return serde_json::json!({ "available": false }).to_string(),
         };
         let seal = &self.state.seals[i];
+
+        // ## 【关键】按文档类型走两条完全不同的验签链路
+        //
+        // 早先这里只有 PDF 一套（读 `seal.byte_range` + `seal.pkcs7`），
+        // 而 OFD 的内嵌函数 `embed_seals_to_ofd` **压根不回传**这两个字段
+        // （签名信息写在 `SignedValue.dat` 里），于是 `(None, None)` 直接落到
+        // `available: false` —— 用户看到的就是「无法获取该签章的签名数据」。
+        //
+        // 这不是"数据丢了"，而是"用 PDF 的模型去读 OFD 的产物"：
+        //
+        // | | PDF | OFD |
+        // |---|---|---|
+        // | 被签范围 | `/ByteRange` 字节区间 | `References` 列出的文件 |
+        // | 签名值 | PKCS#7 `ContentInfo` | `SES_Signature` |
+        //
+        // 所以 OFD 必须走 `ofd_verify::verify_ofd_signature`：
+        // 从包内读 `Sign_N/Signature.xml` + `SignedValue.dat`，
+        // 逐文件比 SM3 摘要，再用内嵌证书的公钥验 SM2。
+        if matches!(self.state.doc_type, crate::types::DocType::Ofd) {
+            return self.verify_ofd_seal_at(i);
+        }
+
         let (br, pkcs7) = match (&seal.byte_range, &seal.pkcs7) {
             (Some(b), Some(p)) if seal.signed && !b.is_empty() && !p.is_empty() => (b, p),
             _ => return serde_json::json!({ "available": false }).to_string(),
@@ -1109,6 +1131,124 @@ impl DocumentEngine {
             "signature_checked": out.signature_checked,
             "format": out.format,
             "error": out.error,
+        })
+        .to_string()
+    }
+
+    /// OFD 专用验签（`verify_seal_at` 的 OFD 分支）
+    ///
+    /// # 为什么单独成一个函数
+    ///
+    /// 1. OFD 的验签对象是**包内多个文件**，不是一段字节区间
+    /// 2. 需要先从 ZIP 字节里把整个包解出来（`raw_data` 是 OFD 的 ZIP 原文）
+    /// 3. 印章与 `Sign_N` 目录的对应关系要按落章顺序推断
+    ///    —— 本项目一枚章对应一个 `Sign_N`，`idx == idx`
+    fn verify_ofd_seal_at(&self, seal_idx: usize) -> String {
+        // ## OFD 必须用 `raw_data`（**签署后**的字节），不能用 `original_data`
+        //
+        // `original_data` 是为 PDF 准备的「预处理前快照」—— PDF 的 `/ByteRange`
+        // 偏移量基于那份字节，所以验签要对它切片。
+        //
+        // OFD 没有 ByteRange，它是「解 ZIP → 逐文件比摘要」，
+        // 必须看**当前**包里到底有什么。用 `original_data` 会读到签署前的包，
+        // 里面压根没有 `Sign_N` 目录 → 报「包内没有找到任何签名」。
+        let data: &[u8] = &self.state.raw_data;
+        if data.is_empty() {
+            return serde_json::json!({
+                "available": false,
+                "error": "文档字节为空，无法验签"
+            })
+            .to_string();
+        }
+
+        // 解包：OFD 是 ZIP，把全部条目读进内存
+        let files = match unzip_all(data) {
+            Ok(f) => f,
+            Err(e) => {
+                return serde_json::json!({
+                    "available": false,
+                    "error": format!("OFD 包解析失败: {}", e)
+                })
+                .to_string()
+            }
+        };
+
+        // 枚举签名目录，按落章顺序与印章下标对应
+        let dirs = crate::ofd_verify::list_sign_dirs(&files);
+        if dirs.is_empty() {
+            // 兜底：若 raw_data 还是签署前的包（例如引擎刚载入、尚未签署），
+            // 再试一次 original_data —— 让它至少能报出"没有签名"而不是空。
+            let alt = if !self.state.original_data.is_empty() {
+                unzip_all(&self.state.original_data).ok()
+            } else {
+                None
+            };
+            let alt_dirs = alt
+                .as_ref()
+                .map(|f| crate::ofd_verify::list_sign_dirs(f))
+                .unwrap_or_default();
+            if alt_dirs.is_empty() {
+                return serde_json::json!({
+                    "available": false,
+                    "error": "包内没有找到任何签名（Signs/Sign_N）"
+                })
+                .to_string();
+            }
+            // 很少走到：说明签署后 raw_data 没更新，用旧包的数据验
+            let sign_dir = if seal_idx < alt_dirs.len() {
+                alt_dirs[seal_idx].1.clone()
+            } else {
+                alt_dirs.last().unwrap().1.clone()
+            };
+            let out = crate::ofd_verify::verify_ofd_signature(alt.as_ref().unwrap(), &sign_dir);
+            return serde_json::json!({
+                "available": true,
+                "digest_ok": out.digest_ok,
+                "signature_ok": out.signature_ok,
+                "signedinfo_ok": out.signedinfo_ok,
+                "cert_present": out.cert_present,
+                "cert_valid_now": out.cert_valid_now,
+                "cert_not_after": out.cert_not_after,
+                "trust_status": out.trust_status,
+                "trust_path": out.trust_path,
+                "digest_checked": out.digest_checked,
+                "signature_checked": out.signature_checked,
+                "format": out.format,
+                "error": out.error,
+                "refs_total": out.refs_total,
+                "refs_matched": out.refs_matched,
+                "sign_dir": sign_dir,
+            })
+            .to_string();
+        }
+
+        // 优先按序号对齐：第 i 枚章 ↔ 第 i 个签名目录
+        let sign_dir = if seal_idx < dirs.len() {
+            dirs[seal_idx].1.clone()
+        } else {
+            // 印章数比签名数多（有章没签成）→ 验最后一个，并在结果里注明
+            dirs.last().unwrap().1.clone()
+        };
+
+        let out = crate::ofd_verify::verify_ofd_signature(&files, &sign_dir);
+
+        serde_json::json!({
+            "available": true,
+            "digest_ok": out.digest_ok,
+            "signature_ok": out.signature_ok,
+            "signedinfo_ok": out.signedinfo_ok,
+            "cert_present": out.cert_present,
+            "cert_valid_now": out.cert_valid_now,
+            "cert_not_after": out.cert_not_after,
+            "trust_status": out.trust_status,
+            "trust_path": out.trust_path,
+            "digest_checked": out.digest_checked,
+            "signature_checked": out.signature_checked,
+            "format": out.format,
+            "error": out.error,
+            "refs_total": out.refs_total,
+            "refs_matched": out.refs_matched,
+            "sign_dir": sign_dir,
         })
         .to_string()
     }
@@ -1507,4 +1647,42 @@ impl Default for DocumentEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 把一个 OFD（ZIP）的全部条目读进内存
+///
+/// # 为什么需要"全读"
+///
+/// OFD 验签与 PDF 根本不同：不是"对一段字节区间算摘要"，
+/// 而是"**逐个文件**算摘要，与 `References/CheckValue` 比对"。
+/// 所以必须把 `Document.xml`、各页 `Content.xml`、`Annotation.xml`、
+/// `DocumentRes.xml`、`Res/*.png` 全部解出来 —— 少一个就有一项验不过。
+///
+/// 只读条目内容、不解析 XML，内存占用可控（OFD 普遍几 MB）。
+fn unzip_all(data: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
+    use std::io::{Cursor, Read};
+
+    let cursor = Cursor::new(data.to_vec());
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| format!("ZIP 解压失败: {}", e))?;
+
+    let mut out: HashMap<String, Vec<u8>> = HashMap::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            // 单个条目坏掉不该让整次验签失败 —— 记着跳过，
+            // 后续 `Reference` 比对时该文件会被记为"不存在"并在 error 里体现
+            Err(_) => continue,
+        };
+        let name = entry.name().to_string();
+        if name.ends_with('/') {
+            continue; // 目录条目
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        out.insert(name, buf);
+    }
+    Ok(out)
 }

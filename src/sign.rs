@@ -21,7 +21,7 @@ use wasm_bindgen::prelude::JsValue;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
-/// 云签服务地址 (REPLACE_WITH_REAL_SIGN_SERVICE 接入点)
+// 云签服务地址 (REPLACE_WITH_REAL_SIGN_SERVICE 接入点)
 thread_local! {
     static CLOUD_SIGN_URL: RefCell<String> = RefCell::new(String::new());
 }

@@ -113,13 +113,77 @@ ZIP 内写 `Doc_0/Signs/Sign_N/{Sign_N.xml, Seal.esl, SignedValue.dat}`。
   类禁用伪元素 + 每页独立 `box-shadow`。**必须断言缝隙像素颜色**；定位缝隙用
   `getBoundingClientRect()`，**不要用 `offsetTop + scrollTop`**（实测偏 97px）
 
+## ⚠️ OFD 签名值必须是裸 SES，不能是 PKCS#7（2026-12-23 根因）
+`GM/T 0099-2020` 7.2.2：`Type="Seal"` 时 `SignedValue.dat` **必须**遵循
+`GB/T 38540-2020`，即 `SES_Signature`（GM/T 0031 V4），**不能**是 PKCS#7 `ContentInfo`。
+福昕按 SES 解 `SignedValue.dat`，包了 PKCS#7 → 解不出来 → 左侧没有「管理数字签名」菜单。
+- `SES_Header@id` 是字面量 **`"ES"`**，版本号一律 **4**，时间一律 `GeneralizedTime`(14位+Z)
+- 证书在 `SESeal` 层与 `SES_Signature` 层各一份且**字节必须相同**
+- `propertyInfo` 必须指向本签名的 `Signature.xml`
+- **`SESeal` 内含 SM2 签名，每次随机 k 不同 → 同一份 esealInfo 签两次字节不同。**
+  `Seal.esl` 与 `TBS_Sign.eseal` 必须复用同一份字节 → `SesParams.eseal_der_cache`
+- 描述文件固定名是 **`Signature.xml`**（GB/T 33190 表1），不是 `Sign_N.xml`
+- **DER INTEGER 必须最小编码**（X.690 8.3.2）：SM2 的 r/s 定长 32B，高位为 0 会产生
+  `02 20 00 13 f1…` 冗余前导零。**OpenSSL 严格拒绝，Rust 侧 `sm2_sig_der_to_raw` 吞零照过
+  → 典型「自己全绿、第三方全红」**。`der::integer_bytes` 已加剥零循环
+- **验第三方产物必须用 `sm2_verify_with_pubkey`**，从产物内嵌证书抠 65B SEC1 点；
+  `sm2_verify` 用内存当前密钥对，验别人签的必然 false
+- 交叉验收法：OpenSSL 签→Rust 验、Rust 签→OpenSSL 验，两边互验都过 ⇒ 问题只在序列化
+
+## ⚠️ `lib.rs` 里 OFD 不预生成签名值（2026-12-23 清理）
+`save_to` / `embed_signatures` 曾在 `match doc_type` 的 OFD 分支调
+`pkcs7::build_mock_pkcs7(ses_sig_der)` 塞进 `seal.signature` —— **那是死代码**：
+`ofd_sign::embed_seals_to_ofd` 全文从不读 `seal.signature`，只吃 `seal_info` + 落章坐标，
+自己在 ZIP 里建 `Signs/Sign_N/` 并重返一遍。危害是白跑一次 SM2 签名，且给后来者
+留下「OFD 签名是 PKCS#7」的错误暗示。现已改成**只有 PDF 才预生成 detached PKCS#7**。
+
+## OFD 验签（`ofd_verify.rs`）
+`verify_seal_at` 必须按 `doc_type` 分流，OFD 走 `ofd_verify::verify_ofd_signature`。
+- **必须用 `raw_data`（签署后字节），不能用 `original_data`**。后者是为 PDF 的
+  ByteRange 准备的"预处理前快照"，用它读到签署前的包、压根没有 `Sign_N` 目录
+- OFD 没有 ByteRange，模型是「解 ZIP → 逐文件算 SM3 → 比 `References/CheckValue` → 用内嵌证书验 `TBS_Sign`」
+
+## ⚠️ OFD 多枚章（2026-12-23 第二轮）
+1. **`update_ofd_xml` 情形 A 曾有致命 off-by-one**：`<Signatures>` 自带 `>`，
+   `op+tok.len()` 后再 `find('>')` 会越过内容找到结束标签的 `>`，
+   于是 `find("</Signatures>")` 恒 None → 第二枚章必报「无法定位 DocRoot」。
+   现已改为 `ofd_xml[op..].find('>')` 只找该开标签自己的终点。
+2. **签名编号不能 `enumerate()` 从 0 数**：「落一枚嵌一次」每次都是独立调用，
+   `seals` 只含一枚新章 → 永远是 `Sign_0/`，把前一枚签名的目录整个覆盖。
+   必须扫包里已有 `Signs/Sign_<n>/` 取 max+1 作为 `base_idx`。
+3. **`sign_entries` 必须先装载已有 `Signatures.xml`**，否则重写列表会把历史条目抹掉。
+4. **`MaxSignId` 按 `s<数字>` 数值取最大**，不能取列表末位。
+5. **增量签署固有语义**：后续落章会改写 `Document.xml`(Annotations引用/MaxUnitID)、
+   `DocumentRes.xml`(新章图片)、`Pages/Page_N/Annotation.xml`(Stamp注释)，
+   所以**前面签名的 CheckValue 必然失效**，任何验签器都会判「签名后被修改」。
+   这不是 bug（与 PDF 增量签名同理）。测试断言须区分「最后一份」与「历史」。
+6. **`Signature.xml` 根节点必须有 `ID`**，且 == `Signatures.xml` 的 `Signature@ID`
+   （GM/T 0099 表B.1）。缺失 → 福昕比对不上 → 直接忽略该签名。
+7. **签名时间/有效期不能硬编码**：`current_time_tuple` 要有 `js_sys::Date::now()`
+   兜底（`set_current_time` 前端曾从未调用）；证书有效期必须 `parse_cert_validity`
+   从证书 DER 读，否则 SES 声明与内嵌证书自相矛盾。
+8. **命名空间必须统一到 `http://www.ofdspec.org/2016`**，且 `normalize_namespace`
+   要**早于任何摘要计算**（步骤 1b/1c）。`sample.ofd` 用私有 `ns.ofd.cn/ofd`，
+   不带前缀的 `<Signatures>` 会继承私有命名空间 → 福昕按标准找不到签名入口
+   → 章可见但「管理数字签名」不出现。**章外观走宽松本地名匹配，签名入口是
+   严格按命名空间找的** —— 这是"只修 A 批次无效"的原因。
+9. **命名空间不可用裸字符串替换**：`http://www.ofdspec.org` 是
+   `.../2016/` 的前缀，顺序不当会级联成 `20162016/20162016/2016`。
+   只改写 `xmlns` / `xmlns:xxx` 属性的**值区间**，一次成型、不回扫。
+
 ## 待办 / 已知缺口
+- ~~`esID` / `Provider@Company` 去掉 `Mock` 字样~~（2026-12-23 完成，esID 改为 `DianJu`）
+- `pdf_verify.rs` 补 SM2 验签分支（P1-2，记得同样处理 distid/Z 值）
 - 证书仍是 Mock 自签，接 CA/UKey 时才替换
 - 左侧工具轨去「打开文件」+ 移到 Rust 层（待拍板）
 - 黄色警告条文字居中（待确认）
 - 默认缩放「适应宽度」：声称完成但**实际未落盘**，`zoomMode` 仍为 `'page'`
 - `test/verify-gm.mjs`、`verify-sun-verify.mjs` 缺 fixture 长期失效
 - `DocumentEngine::save_to` 仍是空实现 `Ok("1")`
+- **等用户人工验证**：`.tmp/for-foxit-one-seal.ofd` 在福昕是否出现「管理数字签名」。
+  若仍不识别，需用户提供一份福昕成功签过名的 OFD 样本做逐字节对照
+  （仓库内两个 `.ofd` 都未签名，无法作参照）
+- `tools/verify_ofd_sign_xml.py` 只适用单签名产物，多签名会把历史失效摘要判成不一致
 
 ## OFD 印章第三方可见性（2026-12-23 修复）
 **双体系**：`Signs/Sign_N/Sign_N.xml` 的 `<StampAnnot>` 按 GB/T 33190-2016 表69
