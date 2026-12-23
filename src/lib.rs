@@ -386,10 +386,15 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
             let doc_type = engine.doc.state.doc_type;
 
             // 为每枚印章构建 PKCS#7 签名值
+            //
             let algorithm = match engine.sign_config.algorithm {
                 types::Algorithm::Rsa => ses::SealAlgorithm::Rsa,
                 types::Algorithm::Sm2 => ses::SealAlgorithm::Sm2,
             };
+            // 注意：这里**不**置 `seal.signed = true`。`signed` 的唯一语义是
+            // 「该章已经写进 raw_data 这份字节里了」，由下面的嵌入步骤成功后统一置位。
+            // 若在这里就置 true，embed_seals_to_pdf 按 `!signed` 挑待嵌章时会一枚不剩，
+            // 整个签章静默丢失（历史 Bug）。
             let mut signed_seals: Vec<types::PlacedSeal> = Vec::new();
             for mut seal in seals {
                 if !seal.signed {
@@ -414,18 +419,33 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
                     );
 
                     seal.signature = Some(pkcs7_der);
-                    seal.signed = true;
                 }
                 signed_seals.push(seal);
             }
 
-            // 嵌入签章到文档
-            let embedded = seal::SealEngine::embed_seals_to_document(
-                &doc_data, &signed_seals, doc_type, algorithm
+            // 嵌入签章到文档。只传尚未嵌入的章 —— 已嵌的章若再嵌一次，
+            // 会在文档里产生重复的 Widget/Sig 对象（同一枚章出现两次）。
+            let pending_seals: Vec<types::PlacedSeal> = signed_seals.iter()
+                .filter(|s| !s.signed)
+                .cloned()
+                .collect();
+            let (embedded, sig_infos) = seal::SealEngine::embed_seals_to_document(
+                &doc_data, &pending_seals, doc_type, algorithm
             ).map_err(|e| {
                 web_sys::console::error_1(&format!("[save_to] 签章嵌入失败: {}", e).into());
                 JsValue::from_str(&e)
             })?;
+
+            // 嵌入成功后，这些章才算真正进入文档字节，此时置 signed，
+            // 并把 ByteRange / PKCS#7 回写到章上 —— 不回写的话「验证」会一直
+            // 返回 available=false，必须重开文档才有值。
+            for s in signed_seals.iter_mut() {
+                s.signed = true;
+                if let Some(info) = sig_infos.iter().find(|i| i.seal_id == s.id) {
+                    s.byte_range = Some(info.byte_range.clone());
+                    s.pkcs7 = Some(info.pkcs7.clone());
+                }
+            }
 
             // 更新文档数据
             engine.doc.state.raw_data = embedded.clone();
@@ -564,8 +584,15 @@ pub async fn get_next_note(node_type: &str, index: i32, param: &str) -> Option<S
 /// 删除指定印章
 #[wasm_bindgen]
 pub async fn delete_note(note_id: &str) -> i32 {
-    with_engine(|engine| {
-        engine.doc.delete_note(note_id).unwrap_or(-1)
+    with_engine(|engine| match engine.doc.delete_note(note_id) {
+        Ok(v) => v,
+        Err(e) => {
+            // 保留拒绝原因：方案 A 下「已嵌入签名的章不可删除」会走到这里。
+            // 对外仍按 OFD_Plugin 契约返回 -1（不抛异常，避免打断调用方），
+            // 但把原因打到控制台，便于排查「为什么点了没反应」。
+            web_sys::console::warn_1(&format!("[delete_note] 拒绝: {}", e).into());
+            -1
+        }
     })
 }
 
@@ -574,7 +601,13 @@ pub async fn delete_note(note_id: &str) -> i32 {
 /// 在经历过删除/撤销导致下标错位时仍能删对。
 #[wasm_bindgen]
 pub async fn delete_seal_by_id(id: i32) -> i32 {
-    let r = with_engine(|engine| engine.doc.delete_seal_by_id(id as i64).unwrap_or(-1));
+    let r = with_engine(|engine| match engine.doc.delete_seal_by_id(id as i64) {
+        Ok(v) => v,
+        Err(e) => {
+            web_sys::console::warn_1(&format!("[delete_seal_by_id] 拒绝: {}", e).into());
+            -1
+        }
+    });
     if r > 0 {
         refresh_render();
     }
@@ -1131,6 +1164,10 @@ pub fn set_show_def_menu(show: i32) {
 
 /// 设置落章光标（印章图像作为鼠标光标）
 /// 对应 OFD_Plugin.SelectPoint(sealImage)
+///
+/// **连续落章**：左键每点一次落一枚章，落章模式**保持**，直到右键才结束。
+/// 结束的判定放在 contextmenu 上，因此这里挂的是常驻监听（不是 once），
+/// 每次点击都会先 ExitSelectPoint 的老逻辑是错误的（那样只能落一枚）。
 #[wasm_bindgen]
 pub async fn select_point(seal_image: &str) {
     let _cursor_url = seal::SealEngine::prepare_seal_cursor(seal_image);
@@ -1139,28 +1176,48 @@ pub async fn select_point(seal_image: &str) {
         let _ = engine.render.set_pointer_events(true);
     });
 
-    // 注入一次性点击事件监听，将坐标转换为文档坐标后回调 JS 的 SelectPoint
+    // 挂两路监听：
+    //   click       —— 继续落章，不退出模式
+    //   contextmenu —— 结束落章模式（右键），清理监听并恢复光标
     let js = r#"
     (function() {
         var screen = document.getElementById('screen');
         if (!screen) return;
-        // 移除旧的点击监听
+
+        // 清理上一轮的监听（重复进入落章模式时必须先移除，否则会重复落章）
         if (window.__wasm_select_point_handler) {
             screen.removeEventListener('click', window.__wasm_select_point_handler);
+            window.__wasm_select_point_handler = null;
         }
+        if (window.__wasm_select_point_cancel) {
+            screen.removeEventListener('contextmenu', window.__wasm_select_point_cancel);
+            window.__wasm_select_point_cancel = null;
+        }
+
+        // 左键：落一枚章后**留在**落章模式，可继续点
         window.__wasm_select_point_handler = function(e) {
+            if (e.button !== undefined && e.button !== 0) return;
             var rect = screen.getBoundingClientRect();
             var x = e.clientX - rect.left;
             var y = e.clientY - rect.top;
-            // 恢复为普通模式(点击一次后退出盖章模式)
-            if (typeof window.ExitSelectPoint === 'function') {
-                window.ExitSelectPoint();
-            }
             if (typeof window.SelectPoint === 'function') {
                 window.SelectPoint(JSON.stringify({left: x, top: y, pageindex: (window.__wasm_current_page || 0)}), '');
             }
         };
         screen.addEventListener('click', window.__wasm_select_point_handler);
+
+        // 右键：结束落章。
+        // 注意：Esc 的兜底由前端 index.html 的全局 keydown 处理（那里本来就有
+        // `if (S.selecting) cancelPick()`），此处不再重复挂，避免两处同时触发。
+        window.__wasm_select_point_cancel = function(e) {
+            if (e && e.type === 'contextmenu') e.preventDefault();
+            if (e && e.stopPropagation) e.stopPropagation();
+            if (typeof window.ExitSelectPoint === 'function') {
+                window.ExitSelectPoint();
+            }
+        };
+        screen.addEventListener('contextmenu', window.__wasm_select_point_cancel);
+
         screen.style.cursor = 'crosshair';
     })()
     "#;
@@ -1168,6 +1225,9 @@ pub async fn select_point(seal_image: &str) {
 }
 
 /// 退出落章选择模式
+///
+/// 必须把 click 与 contextmenu 两路监听**都**清掉，并把 `__wasm_select_point_cancel`
+/// 置空。只清 click 会让右键监听残留，下次进入落章模式时一按右键就误退出。
 #[wasm_bindgen]
 pub fn exit_select_point() {
     with_engine(|engine| {
@@ -1180,6 +1240,10 @@ pub fn exit_select_point() {
         if (window.__wasm_select_point_handler) {
             if (screen) screen.removeEventListener('click', window.__wasm_select_point_handler);
             window.__wasm_select_point_handler = null;
+        }
+        if (window.__wasm_select_point_cancel) {
+            if (screen) screen.removeEventListener('contextmenu', window.__wasm_select_point_cancel);
+            window.__wasm_select_point_cancel = null;
         }
     })()
     "#;
@@ -1605,17 +1669,30 @@ pub async fn embed_signatures() -> Result<i32, JsValue> {
                 );
 
                 seal.signature = Some(pkcs7_der);
-                seal.signed = true;
             }
             signed_seals.push(seal);
         }
 
-        let embedded = seal::SealEngine::embed_seals_to_document(
-            &doc_data, &signed_seals, doc_type, algorithm
+        // 只嵌入尚未进过文档字节的章（语义同 save_to，避免重复 Widget/Sig）
+        let pending_seals: Vec<types::PlacedSeal> = signed_seals.iter()
+            .filter(|s| !s.signed)
+            .cloned()
+            .collect();
+        let (embedded, sig_infos) = seal::SealEngine::embed_seals_to_document(
+            &doc_data, &pending_seals, doc_type, algorithm
         ).map_err(|e| {
             web_sys::console::error_1(&format!("[embed_signatures] 嵌入失败: {}", e).into());
             JsValue::from_str(&e)
         })?;
+
+        // 嵌入成功后才置 signed，并回写 ByteRange / PKCS#7 供立即验签
+        for s in signed_seals.iter_mut() {
+            s.signed = true;
+            if let Some(info) = sig_infos.iter().find(|i| i.seal_id == s.id) {
+                s.byte_range = Some(info.byte_range.clone());
+                s.pkcs7 = Some(info.pkcs7.clone());
+            }
+        }
 
         engine.doc.state.raw_data = embedded;
         engine.doc.state.seals = signed_seals;

@@ -670,8 +670,6 @@
         <div class="menu" id="saveMenu">
           <button data-act="pdf">保存为 PDF<span class="tip">下载</span></button>
           <button data-act="ofd">保存为 OFD<span class="tip">占位</span></button>
-          <div class="msep"></div>
-          <button data-act="embed">仅嵌入签名<span class="tip">不下载</span></button>
         </div>
       </div>
 
@@ -812,7 +810,7 @@
   <!-- ================= 落章模式提示条 ================= -->
   <div class="pickbar" id="pickbar">
     <span class="dot"></span>
-    <span>请在文档上点击落章位置</span>
+    <span id="pickbarText">左键连续落章 · 右键结束（落章后即嵌入签名，不可撤销）</span>
     <button class="cancel" id="pickCancel">取消</button>
   </div>
 
@@ -1441,6 +1439,22 @@
     return S.builtinSeals > 0;
   }
 
+  // ============================================================
+  // 已嵌入签名的章 → 禁止撤销/重做/删除
+  // ------------------------------------------------------------
+  // 方案 A 下「落章即嵌入」：章一点下去，签名就已写进文档字节。
+  // 而引擎的 undo/redo/delete 只动内存里的 seals 数组、**完全不碰 raw_data**，
+  // 所以此时撤销/删除会变成假动作 —— 界面里没了，导出的 PDF 里还在，
+  // 而且会让已生成签名的 ByteRange 作废。
+  //
+  // 判据只认 `signed`（该章确实已进字节），不能写成「有章就禁」：
+  // 否则「AddSeal 后立刻撤销」这类尚未嵌入的常规用例会被一并拦死。
+  // 引擎侧 undo/delete_note/delete_seal_by_id 有同样的兜底守卫。
+  // ============================================================
+  function hasEmbeddedSeal() {
+    return S.seals.some(function (s) { return !!s.signed; });
+  }
+
   // 进入只读态：n 为文档自带的签章数量
   function enterReadonlySignedMode(n) {
     S.builtinSeals = Math.max(1, n | 0);
@@ -1465,18 +1479,6 @@
     if (ro && S.fileName) {
       docName.title = S.fileName + '（已签章，只读）';
     }
-    // 菜单项在这里统一跟随只读态，避免「禁用后忘记恢复」
-    setEmbedSignatureMenu(!ro);
-  }
-
-  // 「仅嵌入签名」不下载、不回写原文件，对已签文档同样会破坏原签名，随只读态一并禁用。
-  // 由 syncSignedUI 统一驱动（而非一次性 disable），否则换回未签文档会永久卡在禁用态。
-  function setEmbedSignatureMenu(enabled) {
-    var btn = saveMenu.querySelector('[data-act="embed"]');
-    if (!btn) return;
-    btn.disabled = !enabled;
-    btn.classList.toggle('is-disabled', !enabled);
-    btn.title = enabled ? '把签名写入当前文档，不触发下载' : '已签文档禁止再次嵌入签名';
   }
 
   // ============================================================
@@ -1576,6 +1578,12 @@
       btnRedo.disabled = true;
       return;
     }
+    // 方案 A：有已嵌入的章时禁用撤销/重做 —— 引擎会拒绝，按钮不该看起来可用。
+    if (hasEmbeddedSeal()) {
+      btnUndo.disabled = true;
+      btnRedo.disabled = true;
+      return;
+    }
     try {
       var p = plugin();
       var u = await p.CanUndo();
@@ -1602,6 +1610,7 @@
   async function doUndo() {
     if (btnUndo.disabled) return;
     if (isSignedReadonly()) { toast('只读模式下不可撤销'); return; }
+    if (hasEmbeddedSeal()) { toast('签章已嵌入文档，不可撤销'); return; }
     var before = snapshotSeals();
     var p = plugin();
     var ok = false;
@@ -1638,6 +1647,7 @@
   async function doRedo() {
     if (btnRedo.disabled) return;
     if (isSignedReadonly()) { toast('只读模式下不可重做'); return; }
+    if (hasEmbeddedSeal()) { toast('签章已嵌入文档，不可重做'); return; }
     var before = snapshotSeals();
     var p = plugin();
     var ok = false;
@@ -2020,8 +2030,8 @@
     if (isSignedReadonly()) { toast('只读模式下不可保存'); return; }
     var p = plugin();
 
-    // TODO(rust): OFD 导出未实现 —— DocumentEngine::save_to 恒返回 "1" 且不产出文件，
-    // 当前 raw_data 仍是 PDF 字节，强行落盘会得到一个改了后缀的 PDF。
+    // OFD 导出未实现 —— 平台只对 PDF 做增量签名，raw_data 始终是 PDF 字节，
+    // 强行落盘会得到一个改了后缀的 PDF。
     if (fmt === 'ofd') {
       toast('OFD 导出需 Rust 层实现（已列为占位项），本次不生成文件');
       return;
@@ -2045,28 +2055,6 @@
     }
   }
 
-  async function embedOnly() {
-    if (!hasDoc()) { toast('请先打开文档'); return; }
-    if (isSignedReadonly()) { toast('只读模式下不可嵌入签名'); return; }
-    var p = plugin();
-    toast('正在嵌入数字签名…');
-    try {
-      var n = await p.EmbedSignatures();
-      if (n > 0) {
-        toast('已嵌入 ' + n + ' 枚数字签名');
-      } else if (n === 0) {
-        toast('没有需要嵌入的签章');
-      } else {
-        toast('嵌入签名失败');
-      }
-      await refreshSeals();
-    } catch (e) {
-      console.error('[embed] 失败:', e);
-      toast('嵌入签名错误：' + (e && e.message ? e.message : e));
-    }
-  }
-
-  // ============================================================
   // 落章流程
   // ============================================================
   var pendingSealB64 = '';        // 纯 base64（无 dataURL 前缀）
@@ -2090,13 +2078,56 @@
   function previewSealImage(input) {
     var file = input.files && input.files[0];
     if (!file) return;
+
+    // 用户很可能直接选一张 JPEG 印章扫描件/照片 —— 而 PDF 嵌入与 canvas 绘制
+    // 两处解码器都只认 8 位非隔行 PNG。历史上就是用这个 JPEG 直接把整块印章
+    // 刷成了实心红（解码失败 → 1x1 纯红兜底被拉伸）。
+    // 这里统一走 canvas 重编码成 PNG：既保证格式，又统一成 RGBA，
+    // 顺带把超过 512px 的大图缩到合理尺寸，避免 PDF 里塞进几 MB 的位图。
+    var MAX_SIDE = 512;
+
     var reader = new FileReader();
     reader.onload = function (e) {
       var dataUrl = e.target.result;
-      pendingSealDataUrl = dataUrl;
-      pendingSealB64 = dataUrl.indexOf(',') >= 0 ? dataUrl.split(',')[1] : dataUrl;
-      document.getElementById('sealPreview').innerHTML =
-        '<img alt="" src="' + dataUrl + '">';
+      var img = new Image();
+      img.onload = function () {
+        var w = img.naturalWidth || img.width;
+        var h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          toast('无法读取该图片的尺寸');
+          return;
+        }
+        var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+        var tw = Math.max(1, Math.round(w * scale));
+        var th = Math.max(1, Math.round(h * scale));
+
+        var canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        var ctx = canvas.getContext('2d');
+        // 必须清成全透明：JPEG 没有 alpha，若原图背景是白色，直接画上去
+        // 会盖住底层 PDF 文字。清空后白色背景仍是白色像素（不透明），
+        // 这是 JPEG 的固有限制，只能靠用户改用透明 PNG 解决；
+        // 但我们不再因为它格式不对而渲染成红块。
+        ctx.clearRect(0, 0, tw, th);
+        ctx.drawImage(img, 0, 0, tw, th);
+
+        var pngUrl;
+        try {
+          pngUrl = canvas.toDataURL('image/png');
+        } catch (err) {
+          toast('该图片无法转换，请换一张 PNG');
+          return;
+        }
+        pendingSealDataUrl = pngUrl;
+        pendingSealB64 = pngUrl.split(',')[1];
+        document.getElementById('sealPreview').innerHTML =
+          '<img alt="" src="' + pngUrl + '">';
+      };
+      img.onerror = function () {
+        toast('无法识别该图片格式，请使用 PNG');
+      };
+      img.src = dataUrl;
     };
     reader.readAsDataURL(file);
   }
@@ -2161,7 +2192,10 @@
     }
   }
 
+  // 统一退出落章模式：右键、取消按钮、Esc、落章失败都走这里。
+  // CloseSelectPoint 会清掉 Rust 侧挂的 click / contextmenu 两路监听并恢复光标。
   function cancelPick() {
+    if (!S.selecting) return;
     S.selecting = false;
     pickbar.classList.remove('show');
     try { plugin().CloseSelectPoint(); } catch (e) { /* ignore */ }
@@ -2169,9 +2203,15 @@
 
   // ---- 引擎回调 ----
 
-  // Rust 的 select_point 会把一次性 click 监听挂到 #screen 上，
+  // Rust 的 select_point 会把常驻 click 监听挂到 #screen 上（连续落章），
   // 传进来的 left/top 是相对 #screen 的坐标，这里换算成目标页内的 50000 比例坐标。
+  //
+  // 连续落章语义：
+  //   · 左键点一次 → 落一章 → **立即嵌入签名**（方案 A）→ 仍在落章模式
+  //   · 右键       → Rust 侧监听调 ExitSelectPoint()，退出落章模式
+  //   · 失败/被拒  → 立即退出，避免卡在 crosshair 状态让用户以为还能继续点
   window.SelectPoint = async function (param) {
+    var keepSelecting = true;   // 失败或被拒时置 false，进而结束落章模式
     try {
       var obj = JSON.parse(param || '{}');
       var p = plugin();
@@ -2201,27 +2241,41 @@
 
       if (ret === -2) {
         // 引擎侧硬守卫：文档自带签章，拒绝落章。前端状态可能因换文档没同步，这里顺手纠正
+        keepSelecting = false;
         if (!isSignedReadonly()) { enterReadonlySignedMode(1); }
         toast('该文档已签章，不可再次签章');
       } else if (ret !== 0 && ret !== -1) {
+        // ── 落章即嵌入（方案 A）──
+        // 落章后立刻把这一枚写入文档字节，不等用户点“保存”。
+        // 嵌入成功后 byte_range / pkcs7 会随 refreshSeals 回填，右键“验证”立即可用。
+        try {
+          await p.EmbedSignatures();
+        } catch (e) {
+          console.error('[落章] 嵌入签名失败:', e);
+          toast('落章成功，但嵌入签名失败：' + (e && e.message ? e.message : e));
+        }
         await refreshSeals();
-        toast('落章成功，点击"保存"完成签署');
+        toast('已落章并嵌入签名（可继续左键落章，右键结束）');
       } else {
+        keepSelecting = false;
         toast('落章失败（' + ret + '）');
       }
     } catch (e) {
+      keepSelecting = false;
       console.error('[SelectPoint] 处理错误:', e);
       toast('落章错误：' + (e && e.message ? e.message : e));
     } finally {
-      S.selecting = false;
-      pickbar.classList.remove('show');
-      try { await plugin().CloseSelectPoint(); } catch (e) { /* ignore */ }
+      // 成功时**保持**落章模式，让用户能连续点；只有失败/被拒才退出。
+      if (!keepSelecting) {
+        cancelPick();
+      }
     }
   };
 
+  // Rust 侧右键监听回调到这里。此时 Rust 已自行清理监听，前端只需收 UI。
+  // 用 cancelPick() 统一出口，保证「右键」和「点取消」结果完全一致。
   window.ExitSelectPoint = function () {
-    S.selecting = false;
-    pickbar.classList.remove('show');
+    cancelPick();
   };
 
   window.PageIndex = function (param) {
@@ -2257,7 +2311,13 @@
   // ============================================================
   function bindSealInteraction() {
     document.addEventListener('contextmenu', function (e) {
-      if (S.selecting) return;
+      // 落章模式下右键 = 结束落章，不能弹印章菜单。
+      // （Rust 侧 select_point 也挂了一个 contextmenu 用于清监听，这里负责收尾 UI）
+      if (S.selecting) {
+        e.preventDefault();
+        cancelPick();
+        return;
+      }
       if (!screen.contains(e.target)) return;
       var canvas = e.target.closest('canvas[data-page]');
       if (!canvas) return;
@@ -2389,11 +2449,7 @@
       if (b.disabled || b.classList.contains('is-disabled')) return;
       saveMenu.classList.remove('open');
       var act = b.getAttribute('data-act');
-      if (act === 'embed') {
-        if (isSignedReadonly()) { toast('该文档已签章，禁止再次嵌入签名'); return; }
-        embedOnly();
-      }
-      else saveAs(act);
+      saveAs(act);
     });
     document.addEventListener('click', function (e) {
       if (!saveMenu.contains(e.target) && e.target !== btnSaveMenu) {

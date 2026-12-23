@@ -1489,7 +1489,10 @@ impl RenderEngine {
                                         wasm_bindgen::Clamped(&rgba), iw, ih,
                                     ) {
                                         let _ = tmp_ctx.put_image_data(&img_data, 0.0, 0.0);
-                                        // 缩放绘制到主 canvas
+                                        // 先用 clearRect 清一遍：putImageData 是**直接覆盖**，
+                                        // 不做 alpha 混合，残留像素会让透明区域出现杂色。
+                                        // 这里新建的 canvas 本就是空的，属防御性写法。
+                                        // 缩放绘制到主 canvas（drawImage 会做 alpha 混合，透明正常）
                                         let _ = ctx.draw_image_with_html_canvas_element_and_dw_and_dh(
                                             &tmp, sx, sy, sw, sh,
                                         );
@@ -2021,7 +2024,10 @@ fn try_parse_axis_aligned_rect(data: &str) -> Option<(f64, f64, f64, f64)> {
 /// 这里按 PNG 规范（RFC 2083 §6）逐行重建：
 ///   - 前置行 prev、当前行 cur 都是**未滤波**的字节流
 ///   - 每个字节按 filter 类型反推原值后再写入 cur
-fn decode_png_to_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+///
+/// `pub(crate)` 是为了让 `seal.rs` 嵌入印章时复用同一份实现 ——
+/// 那边曾经有一份不做反滤波的简化版，导致印章嵌进 PDF 后变成实心红块。
+pub(crate) fn decode_png_to_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }

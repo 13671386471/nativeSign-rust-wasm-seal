@@ -100,7 +100,14 @@ const ensureSealInfo = async () => {
   })()`);
 };
 
-// window.SelectPoint 接受 JSON **字符串**，字段名 pageindex，left/top 相对 #screen
+// 落章必须走真实引擎入口 AddSeal（不经过 window.SelectPoint）。
+//
+// ⚠️ 为什么不用 window.SelectPoint：
+//    自从「落章即嵌入」（方案 A）落地后，SelectPoint 在落章成功后会立刻调
+//    EmbedSignatures()，章变成 signed=true。而引擎的 undo/delete 对已嵌入的章
+//    是明确拒绝的（改内存不改字节会造成 UI 与文件不一致，且作废 ByteRange）。
+//    所以本套件要覆盖的「引擎仍具备撤销/重做能力」必须走**未嵌入**路径，
+//    也就是直接调 AddSeal —— 这正是该能力真实存在的场景。
 const placeSeal = async (pageIdx, px, py) => {
   await ensureSealInfo();
   await page.eval(`(async () => {
@@ -109,12 +116,13 @@ const placeSeal = async (pageIdx, px, py) => {
     const screen = document.getElementById('screen');
     const sr = screen.getBoundingClientRect();
     const r = canvas.getBoundingClientRect();
-    const param = JSON.stringify({
-      pageindex: ${pageIdx},
-      left: (r.left - sr.left) + r.width * ${px},
-      top:  (r.top  - sr.top ) + r.height * ${py}
-    });
-    await window.SelectPoint(param);
+    // SelectPoint 内部把「相对 #screen 的点击点」减去 canvas 偏移得到 canvas 内坐标，
+    // 这里直接按比例取 canvas 内坐标，等价且更直白。
+    const pointX = Math.floor(${px} * 50000);
+    const pointY = Math.floor(${py} * 50000);
+    await window.OFD_Plugin.AddSeal('${pageIdx},' + pointX + ',5,5,' + pointY, '', 'AUTO_ADD_SEAL_FROM_PATH');
+    // 引擎重绘不会同步 JS 侧状态，必须手动拉一次（SelectPoint 里也是这么做的）
+    await window.__app.refreshSeals();
     await new Promise(res => setTimeout(res, 900));
   })()`);
   await sleep(400);

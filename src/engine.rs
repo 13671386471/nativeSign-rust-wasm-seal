@@ -788,8 +788,17 @@ impl DocumentEngine {
     }
 
     /// 保存文档到指定文件路径
+    /// 保存文档 —— 返回 "1" 表示成功
+    ///
+    /// **这里不写盘，是设计如此，不是缺陷。** WASM 没有文件系统访问能力，
+    /// 真正的落盘由前端完成：
+    ///   1. `save_to`（lib.rs）先把待嵌章写入 `state.raw_data`（含增量签名）
+    ///   2. 前端调 `GetDocumentData()` 取字节
+    ///   3. 前端用 Blob + `<a download>` 触发浏览器下载
+    ///
+    /// 注意：OFD 分支目前只有占位，前端 `doSave()` 里已显式拦掉并提示
+    /// 「OFD 导出需 Rust 层实现」，所以本函数不会假装成功。
     pub fn save_to(&self, _file_name: &str, _format: &str, _flags: i32) -> Result<String, String> {
-        // 返回 "1" 表示成功
         Ok("1".to_string())
     }
 
@@ -1112,6 +1121,15 @@ impl DocumentEngine {
         if self.state.builtin_seal_count > 0 {
             return Err("文档自带签章，不允许删除".to_string());
         }
+        // 方案 A（落章即嵌入）下的第二道守卫：只要**当前会话落的章**里有已嵌入的，
+        // 就整体拒绝删除。理由：嵌入后签名已是 raw_data 字节的一部分，这里只做
+        // `seals.remove(idx)`、完全不碰 raw_data，删了会造成「UI 里没有、导出的
+        // PDF 里却有」，并且会作废该签名的 ByteRange。
+        // 判据必须是 `signed` 而非「有章」——否则 test/verify-undo-redo.mjs 里
+        // 「AddSeal 后立刻撤销」的正常用例会被一并拦死。
+        if self.state.seals.iter().any(|s| s.signed) {
+            return Err("已嵌入签名的印章不可删除（落章即嵌入）".to_string());
+        }
         if let Ok(idx) = note_id.parse::<usize>() {
             if idx < self.state.seals.len() {
                 let removed = self.state.seals.remove(idx);
@@ -1136,6 +1154,10 @@ impl DocumentEngine {
         // 防绕过守卫：自带签章的文档不允许删章（同 delete_note）。
         if self.state.builtin_seal_count > 0 {
             return Err("文档自带签章，不允许删除".to_string());
+        }
+        // 同 delete_note：已嵌入的章删了会让 UI 与文件字节不一致。
+        if self.state.seals.iter().any(|s| s.signed) {
+            return Err("已嵌入签名的印章不可删除（落章即嵌入）".to_string());
         }
         let idx = self
             .state
@@ -1183,6 +1205,14 @@ impl DocumentEngine {
         // doUndo 已用 isSignedReadonly() 拦截。但 undo 是 wasm 导出函数，
         // 控制台可直接调，这里兜一道，与 delete_* 的两道校验保持一致。
         if self.state.builtin_seal_count > 0 {
+            return false;
+        }
+        // 方案 A 守卫：撤销同样只改内存 states、不碰 raw_data。
+        // 一旦本会话已有章被嵌入（signed=true），撤销会把「文件里已经有的章」
+        // 从 UI 抹掉，造成下载的 PDF 里有、界面上没有的错位，同时作废 ByteRange。
+        // 判据限定 `signed`，保证 test/verify-undo-redo.mjs 中「AddSeal → Undo」
+        // 这类未嵌入的用例仍然可撤销。
+        if self.state.seals.iter().any(|s| s.signed) {
             return false;
         }
         if let Some(op) = self.state.undo_stack.pop() {

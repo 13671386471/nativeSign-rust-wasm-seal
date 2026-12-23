@@ -141,7 +141,14 @@ pub fn show(seal_json: &str, client_x: f64, client_y: f64) -> Result<(), JsValue
     //
     // 注意：删除项的事件绑定用的是 `if let Some(btn) = ...`，元素不存在时静默跳过，
     // 所以「不生成」不会引出额外错误路径。
-    let deletable = crate::with_engine(|e| e.doc.state.builtin_seal_count == 0);
+    //
+    // 方案 A（落章即嵌入）追加一个条件：本会话落的章一旦已嵌入（signed=true），
+    // 也不给删除入口。删除只改内存 `seals`、不动 `raw_data`，删了会出现
+    // 「界面没有、导出的 PDF 里有」的错位，并作废该签名的 ByteRange。
+    // 引擎侧 delete_seal_by_id / delete_note 有同样的兜底守卫，这里只是把入口藏掉。
+    let deletable = crate::with_engine(|e| {
+        e.doc.state.builtin_seal_count == 0 && !e.doc.state.seals.iter().any(|s| s.signed)
+    });
 
     let (vw, vh) = viewport();
     let menu_w = 120.0;

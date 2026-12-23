@@ -10,9 +10,22 @@ use crate::pkcs7;
 use crate::crypto;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
-/// PKCS#7 /Contents 占位符大小 (hex 字符数, 必须是偶数)
-/// 预留足够空间容纳 PKCS#7 SignedData (含 SES_Signature + 证书)
-const SIGNATURE_CONTENTS_SIZE: usize = 16384;
+/// PKCS#7 /Contents 占位符大小（hex 字符数，必须是偶数）
+///
+/// ⚠️ 这个值 = 预留的**物理字节数 × 2**，写入时是等长覆盖，改小会让签名放不下、
+/// 改大则每枚章都多背一份空白。取值的依据（实测，见 `test/diag-pkcs7-size.mjs`）：
+///
+/// | 场景                                   | PKCS#7 实际大小 |
+/// |----------------------------------------|-----------------|
+/// | 当前 Mock 证书（SM2 487B / RSA 886B）  | 1568 / 1569 B   |
+/// | 真实 CA 证书（典型 1.5~2KB 证书链）    | 约 4~6 KB       |
+/// | 含完整证书链 + 时间戳（RFC3161 token） | 可达 8 KB 以上  |
+///
+/// 原值 16384（8KB）是为「真实证书链 + 时间戳」预留的，在 Mock 证书下冗余 80%。
+/// 现降到 4096（2KB）：Mock 证书下实测仅用 1568B，尚余 480B；
+/// **但接入真实 CA 证书链或 TSA 时间戳后会溢出**（超限会明确报错，不会写出坏文件）。
+/// 届时按实际证书大小上调即可，这个常量是唯一的调节点。
+const SIGNATURE_CONTENTS_SIZE: usize = 4096;
 
 /// 印章引擎 — 管理印章的嵌入、位置计算、骑缝章分割
 pub struct SealEngine;
@@ -110,19 +123,25 @@ impl SealEngine {
     }
 
     /// 将印章数据嵌入到文档数据中
+    ///
+    /// 返回：(新文档字节, 本次嵌入各章的签名信息)
+    /// 签名信息用于回写 `PlacedSeal.byte_range` / `PlacedSeal.pkcs7`，
+    /// 让本次会话里新落的章也能立刻验签（否则要重开文档才有值）。
     pub fn embed_seals_to_document(
         doc_data: &[u8],
         seals: &[PlacedSeal],
         doc_type: DocType,
         algorithm: ses::SealAlgorithm,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, Vec<SealSignInfo>), String> {
         if seals.is_empty() {
-            return Ok(doc_data.to_vec());
+            return Ok((doc_data.to_vec(), Vec::new()));
         }
 
         match doc_type {
             DocType::Pdf => Self::embed_seals_to_pdf(doc_data, seals, algorithm),
-            DocType::Ofd => crate::ofd_sign::embed_seals_to_ofd(doc_data, seals),
+            // OFD 的签名信息已写在 SignedValue.dat 里，不从这条路回传
+            DocType::Ofd => crate::ofd_sign::embed_seals_to_ofd(doc_data, seals)
+                .map(|b| (b, Vec::new())),
         }
     }
 }
@@ -134,27 +153,138 @@ impl SealEngine {
 impl SealEngine {
     /// PDF 签章嵌入 — 创建签名域并嵌入 PKCS#7
     ///
+    /// 采用 **增量更新（incremental update）**：旧字节一个都不动，新对象追加到文件末尾
+    /// 的新版本里，trailer 的 /Prev 指回上一版 xref。这是 PDF 签名的标准做法，
+    /// 也是多方会签能成立的前提 —— 否则重写一次就把前一方的签名全废了。
+    ///
     /// 流程:
-    /// 1. 用 lopdf 解析 PDF, 添加签名 Widget/Annot, 外观流, 图片对象
-    /// 2. 用 lopdf 的 save_to() 输出完整有效的 PDF 字节
-    /// 3. 二次扫描: 找到 /Contents 位置, 计算 ByteRange, 填入 PKCS#7
-    fn embed_seals_to_pdf(data: &[u8], seals: &[PlacedSeal], algorithm: ses::SealAlgorithm) -> Result<Vec<u8>, String> {
-        let mut doc = lopdf::Document::load_mem(data)
+    /// 1. 只挑出「本次会话新落、尚未嵌入」的章（signed=false），已嵌的跳过
+    /// 2. 用 IncrementalDocument 在旧字节之后追加新版本：复制需修改的对象
+    ///    （页面 / Catalog / AcroForm）到新版本，再添加图片 XObject / 外观流 /
+    ///    签名字典 / Widget
+    /// 3. save_to() 输出「旧文件 + 新版本」
+    /// 4. 只在新版本区间内定位 /Contents，算 ByteRange，填 PKCS#7
+    fn embed_seals_to_pdf(
+        data: &[u8],
+        seals: &[PlacedSeal],
+        algorithm: ses::SealAlgorithm,
+    ) -> Result<(Vec<u8>, Vec<SealSignInfo>), String> {
+        // 关键：只处理尚未嵌入的章。
+        // signed=true 表示该章已经写进 data 这份字节里了，再嵌一次会在文档中
+        // 产生重复的 Widget/Sig 对象（同一枚章出现两次，验签时会看到两个域）。
+        let pending: Vec<&PlacedSeal> = seals.iter().filter(|s| !s.signed).collect();
+        if pending.is_empty() {
+            web_sys::console::log_1(&"[embed_pdf] 没有待嵌入的章，原样返回".into());
+            return Ok((data.to_vec(), Vec::new()));
+        }
+
+        let prev_len = data.len();
+
+        // ━━ 为什么是「多轮重建」而不是「事后回填」━━
+        // /ByteRange 的值依赖 /Contents 的字节位置，而它自己的十进制位数又会影响
+        // 后面所有内容的偏移。如果生成完再 splice 进去，xref 表里那些写死的偏移
+        // 就全错了，产物连自己都读不回来（典型报错 "Invalid file trailer"）。
+        // 所以每一轮都用上一轮测到的 ByteRange **整版重建**，让 lopdf 自己把 xref
+        // 算对。正常情况下第二轮就收敛（值不变即稳定）。
+        let mut brs: Vec<[u64; 4]> = vec![[0, 0, 0, 0]; pending.len()];
+
+        let mut output = Vec::new();
+        let mut metas: Vec<SealEmbedMeta> = Vec::new();
+
+        for round in 1..=6usize {
+            let (bytes, m) = Self::build_pdf_version(data, &pending, algorithm, &brs)?;
+
+            // 测出这一版真实的 /Contents 位置，换算成 ByteRange
+            let mut measured: Vec<[u64; 4]> = Vec::with_capacity(m.len());
+            for meta in &m {
+                let (hs, he) = find_contents_hex_range(&bytes, meta.sig_dict_id.0, prev_len)
+                    .ok_or_else(|| format!("未找到签名字典 {} 的 /Contents", meta.sig_dict_id.0))?;
+                measured.push([
+                    0,
+                    (hs - 1) as u64,
+                    (he + 1) as u64,
+                    bytes.len() as u64 - (he + 1) as u64,
+                ]);
+            }
+
+            web_sys::console::log_1(&format!(
+                "[embed_pdf] 第 {} 轮: {} bytes, ByteRange={:?}",
+                round, bytes.len(), measured
+            ).into());
+
+            let converged = measured.len() == metas.len()
+                && measured.iter().zip(brs.iter()).all(|(a, b)| a == b)
+                && !measured.is_empty();
+
+            output = bytes;
+            metas = m;
+
+            if converged {
+                web_sys::console::log_1(&format!(
+                    "[embed_pdf] ByteRange 第 {} 轮收敛, 增量大小 {} + {} = {} bytes",
+                    round, prev_len, output.len() - prev_len, output.len()
+                ).into());
+                break;
+            }
+
+            if round == 6 {
+                return Err("ByteRange 多轮重建未收敛".to_string());
+            }
+            brs = measured;
+        }
+
+        // 收敛后填 PKCS#7。`/Contents` 占位符长度由 SIGNATURE_CONTENTS_SIZE 决定，
+        // 写入值不超过它，属于**等长覆盖**，不会移动任何字节，ByteRange 依然成立。
+        let sigs = fill_pkcs7_signatures(&mut output, &metas, prev_len)?;
+
+        // 把每枚章的 ByteRange / PKCS#7 回传给调用方，写回 PlacedSeal。
+        // 不回传的话，本次会话里新落的章 `byte_range`/`pkcs7` 都是 None，
+        // 「验证」会一直返回 available=false（要重新加载文档才有值）。
+        let mut out_sigs: Vec<SealSignInfo> = Vec::new();
+        for meta in &metas {
+            if let Some(s) = sigs.iter().find(|s| s.sig_dict_id == meta.sig_dict_id) {
+                out_sigs.push(SealSignInfo {
+                    seal_id: meta.seal.id,
+                    byte_range: s.byte_range.clone(),
+                    pkcs7: s.pkcs7.clone(),
+                });
+            }
+        }
+
+        Ok((output, out_sigs))
+    }
+
+    /// 构建一个增量版本：旧字节 + 新对象 + 与内容自洽的 xref/trailer
+    ///
+    /// `brs` 是给每枚待嵌章用的 ByteRange（初值全零，由调用方多轮收敛）。
+    fn build_pdf_version(
+        data: &[u8],
+        pending: &[&PlacedSeal],
+        algorithm: ses::SealAlgorithm,
+        brs: &[[u64; 4]],
+    ) -> Result<(Vec<u8>, Vec<SealEmbedMeta>), String> {
+        let prev = lopdf::Document::load_mem(data)
             .map_err(|e| format!("PDF解析失败: {}", e))?;
 
-        let pages = doc.get_pages();
-        web_sys::console::log_1(&format!("[embed_pdf] 页数={}, 印章数={}", pages.len(), seals.len()).into());
+        let pages = prev.get_pages();
+        web_sys::console::log_1(&format!(
+            "[embed_pdf] 页数={}, 待嵌={}, 原文件 {} bytes",
+            pages.len(), pending.len(), data.len()
+        ).into());
 
-        // 获取 catalog ObjectId
-        let catalog_id = doc.trailer.get(b"Root")
+        // 获取 catalog ObjectId（被 create_from 消费前先取出）
+        let catalog_id = prev.trailer.get(b"Root")
             .ok()
             .and_then(|o| o.as_reference().ok())
             .map(|(id, _)| id)
             .ok_or("无法获取 Catalog")?;
 
+        // 进入增量模式：新对象写进 inc.new_document，旧字节原样保留。
+        let mut inc = lopdf::IncrementalDocument::create_from(data.to_vec(), prev);
+
         let mut seal_metas: Vec<SealEmbedMeta> = Vec::new();
 
-        for seal in seals {
+        for (idx, seal) in pending.iter().enumerate() {
             let page_num = seal.page_index + 1; // 1-based
             let page_obj_id = pages.get(&page_num)
                 .copied()
@@ -165,19 +295,62 @@ impl SealEngine {
                 continue;
             }
 
-            // 获取页面高度 (用于 Y 坐标翻转)
-            let page_height = get_page_height(&doc, page_obj_id);
+            // 增量模式下要改旧对象，必须先把它的副本放进新版本。
+            // 页对象的 /Annots 要追加 Widget，所以必须复制。
+            inc.opt_clone_object_to_new_document(page_obj_id)
+                .map_err(|e| format!("页对象复制到新版本失败: {}", e))?;
+
+            // 获取页面高度 (用于 Y 坐标翻转)。副本已在新版本里，从那里读。
+            let page_height = get_page_height(&inc.new_document, page_obj_id);
 
             // 1. 创建图片 XObject (印章图像)
             let seal_image_bytes = if !seal.seal_info.seal_image.is_empty() {
-                BASE64.decode(&seal.seal_info.seal_image).unwrap_or_else(|_| ses::MOCK_SEAL_PNG.to_vec())
+                BASE64
+                    .decode(&seal.seal_info.seal_image)
+                    .map_err(|e| format!("印章图片 base64 解码失败: {}", e))?
             } else {
                 ses::MOCK_SEAL_PNG.to_vec()
             };
 
-            let img_stream = build_image_xobject(&seal_image_bytes, seal.width, seal.height);
+            let img_stream = match build_image_xobject(&seal_image_bytes) {
+                Some(v) => v,
+                None => {
+                    // 明确失败，不塞纯色兜底图。
+                    // 历史教训：旧代码在这里退化成 1x1 纯红 (220,40,40)，
+                    // 经外观流 120x120 拉伸后整块印章变成实心红方块，
+                    // 用户完全看不出出错，只看到「印章被一层红色盖住」。
+                    // 典型触发：上传 JPEG 印章（业务里最常见的扫描件格式）。
+                    return Err(format!(
+                        "印章图片解码失败：仅支持 8 位非隔行的 PNG（当前数据 {} 字节，\
+                         魔数={}）。请改用以 PNG 格式保存的印章图片。",
+                        seal_image_bytes.len(),
+                        seal_image_bytes
+                            .iter()
+                            .take(4)
+                            .map(|b| format!("{:02X}", b))
+                            .collect::<String>()
+                    ));
+                }
+            };
 
-            let img_dict = lopdf::Dictionary::from_iter([
+            // 有透明通道时单独写一张灰度 SMask（/SMask 是 PDF 里表达透明的标准方式）。
+            // 不写它，DeviceRGB 图像就会把 alpha 丢光 —— 这正是透明背景变实色的成因。
+            let smask_obj_id = img_stream.alpha.as_ref().map(|alpha_data| {
+                let smask_dict = lopdf::Dictionary::from_iter([
+                    ("Type", "XObject".into()),
+                    ("Subtype", "Image".into()),
+                    ("Width", (img_stream.width as i64).into()),
+                    ("Height", (img_stream.height as i64).into()),
+                    ("ColorSpace", "DeviceGray".into()),
+                    ("BitsPerComponent", 8i64.into()),
+                    ("Filter", "FlateDecode".into()),
+                    ("Length", (alpha_data.len() as i64).into()),
+                ]);
+                let obj = lopdf::Stream::new(smask_dict, alpha_data.clone());
+                inc.new_document.add_object(lopdf::Object::Stream(obj))
+            });
+
+            let mut img_pairs: Vec<(&str, lopdf::Object)> = vec![
                 ("Type", "XObject".into()),
                 ("Subtype", "Image".into()),
                 ("Width", (img_stream.width as i64).into()),
@@ -186,9 +359,13 @@ impl SealEngine {
                 ("BitsPerComponent", 8i64.into()),
                 ("Filter", "FlateDecode".into()),
                 ("Length", (img_stream.data.len() as i64).into()),
-            ]);
+            ];
+            if let Some(sid) = smask_obj_id {
+                img_pairs.push(("SMask", lopdf::Object::Reference(sid)));
+            }
+            let img_dict = lopdf::Dictionary::from_iter(img_pairs);
             let img_stream_obj = lopdf::Stream::new(img_dict, img_stream.data);
-            let img_obj_id = doc.add_object(lopdf::Object::Stream(img_stream_obj));
+            let img_obj_id = inc.new_document.add_object(lopdf::Object::Stream(img_stream_obj));
 
             // 2. 创建外观流 (Form XObject)
             let ap_content = format!(
@@ -211,17 +388,19 @@ impl SealEngine {
                 ]))),
             ]);
             let ap_stream_obj = lopdf::Stream::new(ap_dict, ap_content.into_bytes());
-            let ap_obj_id = doc.add_object(lopdf::Object::Stream(ap_stream_obj));
+            let ap_obj_id = inc.new_document.add_object(lopdf::Object::Stream(ap_stream_obj));
 
             // 3. 创建签名字典 (独立对象)
-            // /Contents 占位符: 全零的 hex string
+            // /Contents 占位符: 长度 = SIGNATURE_CONTENTS_SIZE 个 hex 字符，
+            // PKCS#7 写入时等长覆盖，剩余部分保持 '0' 填充。
             let contents_placeholder = vec![0u8; SIGNATURE_CONTENTS_SIZE / 2];
-            // /ByteRange 占位符 (后续替换为真实值)
-            let byte_range_placeholder = lopdf::Object::Array(vec![
-                lopdf::Object::Integer(0),
-                lopdf::Object::Integer(0),
-                lopdf::Object::Integer(0),
-                lopdf::Object::Integer(0),
+            // /ByteRange 初值为全零，后续轮次由调用方给定真实值
+            let br = brs.get(idx).copied().unwrap_or([0, 0, 0, 0]);
+            let byte_range = lopdf::Object::Array(vec![
+                lopdf::Object::Integer(br[0] as i64),
+                lopdf::Object::Integer(br[1] as i64),
+                lopdf::Object::Integer(br[2] as i64),
+                lopdf::Object::Integer(br[3] as i64),
             ]);
 
             let sign_time = "D:20260710163000+08'00'";
@@ -229,13 +408,13 @@ impl SealEngine {
                 ("Type", "Sig".into()),
                 ("Filter", "Adobe.PPKLite".into()),
                 ("SubFilter", "adbe.pkcs7.detached".into()),
-                ("ByteRange", byte_range_placeholder),
+                ("ByteRange", byte_range),
                 ("Contents", lopdf::Object::String(contents_placeholder, lopdf::StringFormat::Hexadecimal)),
                 ("M", sign_time.into()),
                 ("Name", lopdf::Object::String(seal.seal_info.seal_name.as_bytes().to_vec(), lopdf::StringFormat::Literal)),
                 ("Reason", lopdf::Object::String(b"Sign".to_vec(), lopdf::StringFormat::Literal)),
             ]);
-            let sig_dict_id = doc.add_object(lopdf::Object::Dictionary(sig_dict));
+            let sig_dict_id = inc.new_document.add_object(lopdf::Object::Dictionary(sig_dict));
 
             // 4. 创建 Widget 注释
             // Y 坐标翻转: seal.y 是从顶部计算的距离, PDF 坐标从底部开始
@@ -258,19 +437,19 @@ impl SealEngine {
                     ("N", lopdf::Object::Reference(ap_obj_id)),
                 ]))),
             ]);
-            let widget_id = doc.add_object(lopdf::Object::Dictionary(widget_dict));
+            let widget_id = inc.new_document.add_object(lopdf::Object::Dictionary(widget_dict));
 
             // 5. 添加 Widget 到页面的 /Annots
-            add_widget_to_page_annots(&mut doc, page_obj_id, widget_id)?;
+            add_widget_to_page_annots(&mut inc, page_obj_id, widget_id)?;
 
             // 6. 添加到 AcroForm /Fields
-            add_field_to_acroform(&mut doc, catalog_id, widget_id)?;
+            add_field_to_acroform(&mut inc, catalog_id, widget_id)?;
 
             seal_metas.push(SealEmbedMeta {
                 sig_dict_id,
                 widget_id,
                 page_obj_id,
-                seal: seal.clone(),
+                seal: (*seal).clone(),
                 algorithm,
             });
 
@@ -281,19 +460,13 @@ impl SealEngine {
             ).into());
         }
 
-        // 7. 用 lopdf 保存为完整 PDF 字节
-        let mut output = Vec::new();
-        doc.save_to(&mut output)
+        // 输出「旧字节 + 新版本」。save_internal 会先原样写出 prev 字节，
+        // 再追加新对象和新的 xref/trailer（trailer 带 /Prev 指回旧 xref）。
+        let mut out = Vec::new();
+        inc.save_to(&mut out)
             .map_err(|e| format!("PDF保存失败: {}", e))?;
 
-        web_sys::console::log_1(&format!(
-            "[embed_pdf] PDF 已保存, {} bytes, 开始填充签名", output.len()
-        ).into());
-
-        // 8. 二次处理: 计算 ByteRange 并填入 PKCS#7
-        finalize_pdf_signatures(&mut output, &seal_metas)?;
-
-        Ok(output)
+        Ok((out, seal_metas))
     }
 }
 
@@ -323,29 +496,34 @@ fn get_obj_f64(obj: &lopdf::Object) -> f64 {
 }
 
 /// 添加 Widget 到页面的 /Annots 数组
+///
+/// 增量模式下 `new_document` 里只有新对象，页面对象和它引用的 /Annots 数组
+/// 可能还留在 `prev_documents`。直接 `get_object` 会报
+/// "A required object was not found"，所以凡是准备修改的对象都要先 clone 到新版本。
 fn add_widget_to_page_annots(
-    doc: &mut lopdf::Document,
+    inc: &mut lopdf::IncrementalDocument,
     page_id: lopdf::ObjectId,
     widget_id: lopdf::ObjectId,
 ) -> Result<(), String> {
-    // 先读取现有 Annots
+    // 页对象本身（调用方通常已 clone，这里再保险一次，已存在则跳过）
+    inc.opt_clone_object_to_new_document(page_id)
+        .map_err(|e| format!("页面复制到新版本失败: {}", e))?;
+
+    // 先读取现有 Annots；若 /Annots 是间接引用，必须把被引用的数组对象也 clone 过来
     let existing_annots: Vec<lopdf::Object> = {
+        let doc = &mut inc.new_document;
         let page = doc.get_object(page_id).map_err(|e| format!("页面获取失败: {}", e))?;
         let dict = page.as_dict().map_err(|e| format!("页面非字典: {}", e))?;
         if let Ok(annots_val) = dict.get(b"Annots") {
             if let Ok(arr) = annots_val.as_array() {
                 arr.clone()
             } else if let Ok(ref_id) = annots_val.as_reference() {
-                // Annots 是间接引用
-                if let Ok(ref_obj) = doc.get_object(ref_id) {
-                    if let Ok(arr) = ref_obj.as_array() {
-                        arr.clone()
-                    } else {
-                        vec![]
-                    }
-                } else {
-                    vec![]
-                }
+                // Annots 是间接引用 —— 必须 clone 到新版本才能读内容并改
+                inc.opt_clone_object_to_new_document(ref_id)
+                    .map_err(|e| format!("Annots 复制到新版本失败: {}", e))?;
+                let ref_obj = inc.new_document.get_object(ref_id)
+                    .map_err(|e| format!("Annots 获取失败: {}", e))?;
+                ref_obj.as_array().map(|a| a.clone()).unwrap_or_default()
             } else {
                 vec![]
             }
@@ -359,7 +537,8 @@ fn add_widget_to_page_annots(
     new_annots.push(lopdf::Object::Reference(widget_id));
 
     // 写回页面
-    let page = doc.get_object_mut(page_id).map_err(|e| format!("页面获取失败: {}", e))?;
+    let page = inc.new_document.get_object_mut(page_id)
+        .map_err(|e| format!("页面获取失败: {}", e))?;
     let dict = page.as_dict_mut().map_err(|e| format!("页面非字典: {}", e))?;
     dict.set("Annots", lopdf::Object::Array(new_annots));
 
@@ -367,14 +546,23 @@ fn add_widget_to_page_annots(
 }
 
 /// 添加字段到 AcroForm (如果不存在则创建)
+///
+/// 同 `add_widget_to_page_annots`：Catalog 与 AcroForm 对象都还在旧版本里，
+/// 必须 clone 到新版本后才能修改。
 fn add_field_to_acroform(
-    doc: &mut lopdf::Document,
+    inc: &mut lopdf::IncrementalDocument,
     catalog_id: u32,
     widget_id: lopdf::ObjectId,
 ) -> Result<(), String> {
+    let catalog_oid = (catalog_id, 0);
+
+    // Catalog 必须先进入新版本（否则读取就失败）
+    inc.opt_clone_object_to_new_document(catalog_oid)
+        .map_err(|e| format!("Catalog复制到新版本失败: {}", e))?;
+
     // 检查 catalog 是否有 AcroForm
     let acroform_ref = {
-        let catalog = doc.get_object((catalog_id, 0))
+        let catalog = inc.new_document.get_object(catalog_oid)
             .map_err(|e| format!("Catalog获取失败: {}", e))?;
         let cat_dict = catalog.as_dict().map_err(|e| format!("Catalog非字典: {}", e))?;
         cat_dict.get(b"AcroForm")
@@ -384,9 +572,14 @@ fn add_field_to_acroform(
     };
 
     if let Some(acro_id) = acroform_ref {
+        let acro_oid = (acro_id, 0);
+        // AcroForm 对象也要进新版本
+        inc.opt_clone_object_to_new_document(acro_oid)
+            .map_err(|e| format!("AcroForm复制到新版本失败: {}", e))?;
+
         // 已有 AcroForm, 添加字段
         let existing_fields: Vec<lopdf::Object> = {
-            let acro = doc.get_object((acro_id, 0))
+            let acro = inc.new_document.get_object(acro_oid)
                 .map_err(|e| format!("AcroForm获取失败: {}", e))?;
             let acro_dict = acro.as_dict().map_err(|e| format!("AcroForm非字典: {}", e))?;
             match acro_dict.get(b"Fields") {
@@ -398,7 +591,7 @@ fn add_field_to_acroform(
         let mut new_fields = existing_fields;
         new_fields.push(lopdf::Object::Reference(widget_id));
 
-        let acro = doc.get_object_mut((acro_id, 0))
+        let acro = inc.new_document.get_object_mut(acro_oid)
             .map_err(|e| format!("AcroForm获取失败: {}", e))?;
         let acro_dict = acro.as_dict_mut().map_err(|e| format!("AcroForm非字典: {}", e))?;
         acro_dict.set("Fields", lopdf::Object::Array(new_fields));
@@ -409,9 +602,9 @@ fn add_field_to_acroform(
             ("Fields", lopdf::Object::Array(vec![lopdf::Object::Reference(widget_id)])),
             ("SigFlags", lopdf::Object::Integer(3)),
         ]);
-        let acro_id = doc.add_object(lopdf::Object::Dictionary(acro_dict));
+        let acro_id = inc.new_document.add_object(lopdf::Object::Dictionary(acro_dict));
 
-        let catalog = doc.get_object_mut((catalog_id, 0))
+        let catalog = inc.new_document.get_object_mut(catalog_oid)
             .map_err(|e| format!("Catalog获取失败: {}", e))?;
         let cat_dict = catalog.as_dict_mut().map_err(|e| format!("Catalog非字典: {}", e))?;
         cat_dict.set("AcroForm", lopdf::Object::Reference(acro_id));
@@ -430,109 +623,52 @@ struct SealEmbedMeta {
 }
 
 /// 解压后的图片数据
+///
+/// `alpha` 有值时表示这张图带透明通道，嵌入时必须以 `/SMask` 单独输出，
+/// 否则 PDF 的 DeviceRGB 图像会把 alpha 直接丢掉 —— 透明背景会被填成
+/// 最后一个可见像素的颜色（早期就是因此把整块印章区域刷成实心红）。
 struct ImageData {
     width: u32,
     height: u32,
     data: Vec<u8>, // RGB raw, FlateDecode 压缩
+    /// 灰度 alpha 通道（1 字节/像素），已 FlateDecode 压缩
+    alpha: Option<Vec<u8>>,
 }
 
-/// 构建图片 XObject 数据 (PNG → RGB raw + FlateDecode)
-fn build_image_xobject(png_data: &[u8], _target_w: f64, _target_h: f64) -> ImageData {
-    match parse_png_to_rgb(png_data) {
-        Some((w, h, rgb)) => {
-            let compressed = flate_compress(&rgb);
-            ImageData { width: w, height: h, data: compressed }
+/// 构建图片 XObject 数据 (PNG → RGB raw + 可选 alpha，均 FlateDecode)
+///
+/// 返回 `None` 表示**无法解码这张图**（不是 PNG、调色板 PNG、16bit 等）。
+/// 调用方必须据此显式处理，**不能**静默塞一张纯色兜底图 —— 那会把
+/// 整个印章区域刷成一块实心颜色，用户完全看不出原本想盖什么。
+fn build_image_xobject(png_data: &[u8]) -> Option<ImageData> {
+    let (w, h, rgba) = crate::render::decode_png_to_rgba(png_data)?;
+
+    // RGBA → RGB + alpha 两个平面。
+    // 不做「alpha 与白底预乘」：那是把透明变成白色的旧做法，会让印章在
+    // 有色背景上出现白边。这里保留真 alpha，交给 /SMask 处理。
+    let n = (w as usize) * (h as usize);
+    let mut rgb = Vec::with_capacity(n * 3);
+    let mut alpha = Vec::with_capacity(n);
+    let mut has_transparency = false;
+
+    for i in 0..n {
+        let o = i * 4;
+        rgb.push(rgba[o]);
+        rgb.push(rgba[o + 1]);
+        rgb.push(rgba[o + 2]);
+        let a = rgba[o + 3];
+        if a != 255 {
+            has_transparency = true;
         }
-        None => {
-            let rgb = vec![220, 40, 40];
-            let compressed = flate_compress(&rgb);
-            ImageData { width: 1, height: 1, data: compressed }
-        }
-    }
-}
-
-/// 简化 PNG 解析: 提取 RGBA → RGB
-fn parse_png_to_rgb(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
-        return None;
+        alpha.push(a);
     }
 
-    let mut pos = 8;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut bit_depth = 0u8;
-    let mut color_type = 0u8;
-    let mut idat_data: Vec<u8> = Vec::new();
-
-    while pos < data.len() {
-        if pos + 8 > data.len() { break; }
-        let length = u32::from_be_bytes([data[pos], data[pos+1], data[pos+2], data[pos+3]]) as usize;
-        let chunk_type = &data[pos+4..pos+8];
-        let chunk_data_start = pos + 8;
-
-        if chunk_data_start + length > data.len() { break; }
-
-        match chunk_type {
-            b"IHDR" => {
-                width = u32::from_be_bytes([data[chunk_data_start], data[chunk_data_start+1], data[chunk_data_start+2], data[chunk_data_start+3]]);
-                height = u32::from_be_bytes([data[chunk_data_start+4], data[chunk_data_start+5], data[chunk_data_start+6], data[chunk_data_start+7]]);
-                bit_depth = data[chunk_data_start+8];
-                color_type = data[chunk_data_start+9];
-            }
-            b"IDAT" => {
-                idat_data.extend_from_slice(&data[chunk_data_start..chunk_data_start+length]);
-            }
-            b"IEND" => break,
-            _ => {}
-        }
-
-        pos = chunk_data_start + length + 4;
-    }
-
-    if width == 0 || height == 0 || idat_data.is_empty() || bit_depth != 8 {
-        return None;
-    }
-
-    let raw = flate_decompress(&idat_data)?;
-
-    let bytes_per_pixel = match color_type {
-        2 => 3,
-        6 => 4,
-        0 => 1,
-        4 => 2,
-        _ => return None,
-    };
-
-    let stride = width as usize * bytes_per_pixel;
-    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    let mut raw_pos = 0;
-
-    for _y in 0..height as usize {
-        if raw_pos >= raw.len() { break; }
-        raw_pos += 1; // skip filter byte
-        let row_start = raw_pos;
-        for _x in 0..width as usize {
-            let px = row_start + _x * bytes_per_pixel;
-            if px + bytes_per_pixel > raw.len() { break; }
-            match color_type {
-                2 => rgb.extend_from_slice(&raw[px..px+3]),
-                6 => {
-                    let a = raw[px+3] as u32;
-                    rgb.push((raw[px] as u32 * a / 255 + (255 - a) * 255 / 255) as u8);
-                    rgb.push((raw[px+1] as u32 * a / 255 + (255 - a) * 255 / 255) as u8);
-                    rgb.push((raw[px+2] as u32 * a / 255 + (255 - a) * 255 / 255) as u8);
-                }
-                0 => {
-                    let g = raw[px];
-                    rgb.extend_from_slice(&[g, g, g]);
-                }
-                _ => {}
-            }
-        }
-        raw_pos = row_start + stride;
-    }
-
-    Some((width, height, rgb))
+    Some(ImageData {
+        width: w,
+        height: h,
+        data: flate_compress(&rgb),
+        alpha: if has_transparency { Some(flate_compress(&alpha)) } else { None },
+    })
 }
 
 /// FlateDecode 压缩 (zlib)
@@ -557,59 +693,32 @@ fn flate_decompress(data: &[u8]) -> Option<Vec<u8>> {
     Some(result)
 }
 
-/// 二次处理: 计算 ByteRange 并填入 PKCS#7 签名值
-fn finalize_pdf_signatures(
+/// 填入 PKCS#7 签名值
+///
+/// 前置条件：ByteRange 已由调用方多轮重建收敛并写进字典，这里的 /Contents
+/// 位置就是最终位置。`/Contents` 占位长度由 SIGNATURE_CONTENTS_SIZE 决定，
+/// 写入值只要不超过它，就是**等长覆盖**，不会移动任何字节，ByteRange 依然成立。
+///
+/// `search_from` 是增量更新的分界点：只在新版本区间内定位，避免认出旧版本里的
+/// 同名对象（多方会签时旧版本里已经有 /Sig 字典）。
+fn fill_pkcs7_signatures(
     data: &mut Vec<u8>,
     seal_metas: &[SealEmbedMeta],
-) -> Result<(), String> {
+    search_from: usize,
+) -> Result<Vec<FilledSig>, String> {
+    let mut out: Vec<FilledSig> = Vec::with_capacity(seal_metas.len());
+
     for meta in seal_metas {
-        // ━━ 迭代法计算正确的 ByteRange ━━
-        // 替换 ByteRange 会改变数据长度, 从而移动 /Contents 位置。
-        // 需要迭代直到 ByteRange 字符串长度稳定 (通常 2-3 轮收敛)。
-        let mut prev_br = String::new();
-        let mut hex_start;
-        let mut hex_end;
+        // 1. 定位最终的 /Contents <hex> 范围
+        let (hex_start, hex_end) = find_contents_hex_range(data, meta.sig_dict_id.0, search_from)
+            .ok_or_else(|| format!("未找到签名字典 {} 的 /Contents", meta.sig_dict_id.0))?;
 
-        loop {
-            // 1. 找到 /Contents <hex> 的位置
-            let (hs, he) = find_contents_hex_range(data, meta.sig_dict_id.0)
-                .ok_or_else(|| format!("未找到签名字典 {} 的 /Contents", meta.sig_dict_id.0))?;
-            hex_start = hs;
-            hex_end = he;
-
-            // 2. 计算 ByteRange
-            // [0, (hex_start - 1), (hex_end + 1), (data.len() - hex_end - 1)]
-            let br_0: u64 = 0;
-            let br_1: u64 = (hex_start - 1) as u64;
-            let br_2: u64 = (hex_end + 1) as u64;
-            let br_3: u64 = data.len() as u64 - br_2;
-
-            let new_br = format!("[{} {} {} {}]", br_0, br_1, br_2, br_3);
-
-            if new_br == prev_br {
-                // 字符串稳定, 退出迭代
-                break;
-            }
-
-            prev_br = new_br.clone();
-            replace_byterange_in_bytes(data, meta.sig_dict_id.0, &new_br)?;
-        }
-
-        // 3. 重新确认最终的 /Contents 位置 (ByteRange 已稳定)
-        let (hex_start, hex_end) = find_contents_hex_range(data, meta.sig_dict_id.0)
-            .ok_or_else(|| format!("最终未找到 /Contents"))?;
-
-        web_sys::console::log_1(&format!(
-            "[finalize] sig_dict={} Contents hex 范围: [{}, {}), 长度={}, ByteRange={}",
-            meta.sig_dict_id.0, hex_start, hex_end, hex_end - hex_start, prev_br
-        ).into());
-
-        // 4. 计算文档摘要 (ByteRange 指定的字节范围)
+        // 2. 计算文档摘要 (ByteRange 指定的字节范围，即跳过 <...> 之间的 hex)
         let mut hash_data = Vec::with_capacity(data.len() - (hex_end - hex_start + 2));
         hash_data.extend_from_slice(&data[0..hex_start - 1]);    // Part 1 (before <)
         hash_data.extend_from_slice(&data[hex_end + 1..]);       // Part 2 (after >)
 
-        // 5. 构建 SES 参数和 PKCS#7
+        // 3. 构建 SES 参数和 PKCS#7
         let algorithm = meta.algorithm;
         let ses_params = ses::ses_params_from_seal_info(&meta.seal.seal_info, algorithm);
 
@@ -627,44 +736,103 @@ fn finalize_pdf_signatures(
             ses_params.sign_time,
         );
 
-        // 6. 将 PKCS#7 编码为十六进制并填入 /Contents
+        // 4. 将 PKCS#7 编码为十六进制并填入 /Contents
         let pkcs7_hex = hex::encode(&pkcs7_der);
 
         if pkcs7_hex.len() > SIGNATURE_CONTENTS_SIZE {
+            // 这条报错几乎只会在「接入真实 CA 证书链 / TSA 时间戳」时出现：
+            // 当前 4096 hex (2KB) 是按 Mock 证书（约 1.5KB PKCS#7）定的，
+            // 真实证书链会把它撑爆。给出可直接照做的修复值。
+            let need = ((pkcs7_hex.len() + 1023) / 1024) * 1024;
             return Err(format!(
-                "PKCS#7 签名值过大 ({} hex chars), 超过预留空间 ({} chars)",
-                pkcs7_hex.len(), SIGNATURE_CONTENTS_SIZE
+                "PKCS#7 签名值过大 ({} hex chars = {} bytes), 超过预留 {} hex chars ({} bytes)。\
+                 请把 src/seal.rs 的 SIGNATURE_CONTENTS_SIZE 上调到至少 {} \
+                 （建议 {}）后重新编译。",
+                pkcs7_hex.len(), pkcs7_hex.len() / 2,
+                SIGNATURE_CONTENTS_SIZE, SIGNATURE_CONTENTS_SIZE / 2,
+                need * 2, need * 2
             ));
         }
 
-        // 填入十六进制值, 剩余部分保持 '0' 填充
+        // 等长覆盖: 只改前 N 个字符, 剩余部分保持 '0' 填充
         let pkcs7_bytes = pkcs7_hex.as_bytes();
         for (i, &byte) in pkcs7_bytes.iter().enumerate() {
             data[hex_start + i] = byte;
         }
 
         web_sys::console::log_1(&format!(
-            "[finalize] 签名字典 {} 填充完成: PKCS#7={} bytes, hex={} chars",
-            meta.sig_dict_id.0, pkcs7_der.len(), pkcs7_hex.len()
+            "[finalize] 签名字典 {} 填充完成: Contents 范围=[{}, {}), PKCS#7={} bytes, hex={} chars",
+            meta.sig_dict_id.0, hex_start, hex_end, pkcs7_der.len(), pkcs7_hex.len()
         ).into());
+
+        // 记录本枚章的可验签信息（ByteRange 用最终收敛值，PKCS#7 用原始 DER）
+        out.push(FilledSig {
+            sig_dict_id: meta.sig_dict_id,
+            byte_range: vec![
+                0,
+                (hex_start - 1) as i64,
+                (hex_end + 1) as i64,
+                data.len() as i64 - (hex_end + 1) as i64,
+            ],
+            pkcs7: pkcs7_der,
+        });
     }
 
-    Ok(())
+    Ok(out)
+}
+
+/// 一次填充的结果：供回写到 `PlacedSeal` 做验签用
+struct FilledSig {
+    sig_dict_id: lopdf::ObjectId,
+    byte_range: Vec<i64>,
+    pkcs7: Vec<u8>,
+}
+
+/// 回传给引擎的「章 → 签名信息」映射项
+pub struct SealSignInfo {
+    pub seal_id: usize,
+    pub byte_range: Vec<i64>,
+    pub pkcs7: Vec<u8>,
+}
+
+/// 判断 `pos` 处是否是某个对象号的**边界**（前面不是数字）
+///
+/// 对象号的字符串匹配有子串陷阱：找 `"100 0 obj"` 会命中 `"1100 0 obj"` 里的
+/// 后半段，于是定位到错误对象的 /Contents。增量更新后新对象号必然大于旧对象
+/// （`new_from_prev` 里 `max_id = prev.max_id`），同一个数字更容易与旧对象号的
+/// 尾部撞车，因此边界校验不能省。
+fn is_obj_boundary(data: &[u8], pos: usize) -> bool {
+    pos == 0 || !data[pos - 1].is_ascii_digit()
 }
 
 /// 在数据中查找指定签名字典对象的 /Contents <hex> 范围
 /// 返回 (hex_start, hex_end): hex_start 是第一个 hex 字符的位置, hex_end 是 > 的位置
 ///
+/// `search_from` 是增量更新的分界点，只在 `>= search_from` 的区间里找对象定义。
+/// 旧版本里可能已有同号对象或别的 /Sig 字典（多方会签时），全文件搜会认错。
+///
 /// 注意: lopdf 0.34 的 write_dictionary 对 String 类型不插入分隔空格,
 /// 输出 /Contents<000...000> 而非 /Contents <000...000>。
 /// 因此搜索必须兼容两种格式。
-fn find_contents_hex_range(data: &[u8], sig_obj_id: u32) -> Option<(usize, usize)> {
+fn find_contents_hex_range(
+    data: &[u8],
+    sig_obj_id: u32,
+    search_from: usize,
+) -> Option<(usize, usize)> {
     let prefix = format!("{} 0 obj", sig_obj_id);
     let prefix_bytes = prefix.as_bytes();
 
-    // 找到签名字典对象定义
-    let obj_pos = data.windows(prefix_bytes.len())
-        .position(|w| w == prefix_bytes)?;
+    // 找到签名字典对象定义（限定在新版本区间内，且校验对象号左边界）
+    let region_start = search_from.min(data.len());
+    let region = data.get(region_start..)?;
+    let mut obj_pos = None;
+    for (rel, w) in region.windows(prefix_bytes.len()).enumerate() {
+        if w == prefix_bytes && is_obj_boundary(data, region_start + rel) {
+            obj_pos = Some(region_start + rel);
+            break;
+        }
+    }
+    let obj_pos = obj_pos?;
 
     // 在对象定义后找 /Contents 后跟 < (中间可能有空白)
     // lopdf 0.34 输出 /Contents< (无空格) 或 /Contents < (有空格), 都需兼容
@@ -709,63 +877,6 @@ fn find_contents_hex_range(data: &[u8], sig_obj_id: u32) -> Option<(usize, usize
 
     // hex_end 现在指向 '>'
     Some((hex_start, hex_end))
-}
-
-/// 替换签名字典中的 /ByteRange 值
-fn replace_byterange_in_bytes(
-    data: &mut Vec<u8>,
-    sig_obj_id: u32,
-    new_range: &str,
-) -> Result<(), String> {
-    let prefix = format!("{} 0 obj", sig_obj_id);
-    let prefix_bytes = prefix.as_bytes();
-
-    let obj_pos = data.windows(prefix_bytes.len())
-        .position(|w| w == prefix_bytes)
-        .ok_or("未找到签名字典对象")?;
-
-    // 在对象内查找 /ByteRange
-    let search_start = obj_pos;
-    let search_end = data.len().min(search_start + 2000); // 搜索范围限制
-    let br_marker = b"/ByteRange";
-
-    let br_pos = data[search_start..search_end]
-        .windows(br_marker.len())
-        .position(|w| w == br_marker)
-        .map(|p| search_start + p)
-        .ok_or("未找到 /ByteRange")?;
-
-    // 找到 /ByteRange 后的 [ ... ]
-    let arr_start = br_pos + br_marker.len();
-    // 跳过空白找 [
-    let mut p = arr_start;
-    while p < data.len() && (data[p] == b' ' || data[p] == b'\n' || data[p] == b'\r' || data[p] == b'\t') {
-        p += 1;
-    }
-    if p >= data.len() || data[p] != b'[' {
-        return Err("/ByteRange 后未找到 [".to_string());
-    }
-    let bracket_start = p;
-
-    // 找到匹配的 ]
-    let mut bracket_end = bracket_start + 1;
-    while bracket_end < data.len() && data[bracket_end] != b']' {
-        bracket_end += 1;
-    }
-    if bracket_end >= data.len() {
-        return Err("/ByteRange 未找到 ]".to_string());
-    }
-    bracket_end += 1; // 包含 ]
-
-    // 替换为新值
-    let new_str = format!("/ByteRange {}", new_range);
-    data.splice(br_pos..bracket_end, new_str.as_bytes().iter().copied());
-
-    web_sys::console::log_1(&format!(
-        "[replace_br] 对象 {} /ByteRange 已替换为: {}", sig_obj_id, new_range
-    ).into());
-
-    Ok(())
 }
 
 // ============================================================

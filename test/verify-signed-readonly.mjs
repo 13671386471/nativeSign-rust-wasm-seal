@@ -11,7 +11,7 @@
  *   4. 警告条文案含「已带有签章」+ 页签数量
  *   5. 文档 chip 出现「已签章」标记
  *   6. 签章按钮 disabled，tooltip 变为「该文档已签章，不可再次签章」
- *   7. 「仅嵌入签名」菜单项被禁用
+ *   7. 「仅嵌入签名」菜单项已下线（落章即嵌入，不再需要）
  *   8. openSealModal() 直接调用也拦得住（不只靠按钮 disabled）
  *   9. 引擎侧硬守卫：AddSeal 返回 -2
  *  10. 已签 OFD：同样识别（这轮新补的 ofd_seals.rs）
@@ -83,10 +83,12 @@ const snap = () => page.eval(`(() => {
     barCloseCtrls: bar.querySelectorAll('button,[role="button"],[aria-label*="关闭"],[title*="关闭"]').length,
     signDisabled: sign.disabled,
     signTitle: sign.title,
-    embedDisabled: (() => {
-      const b = document.querySelector('#saveMenu [data-act="embed"]');
-      return b ? (b.disabled || b.classList.contains('is-disabled')) : null;
-    })(),
+    // 「仅嵌入签名」菜单项已按需求下线（落章即嵌入，不再需要单独的嵌入入口）。
+    // 这里改为记录它是否还存在，断言侧统一改为「必须不存在」。
+    embedMenuExists: !!document.querySelector('#saveMenu [data-act="embed"]'),
+    // 保存菜单在 2 项（pdf/ofd）之外是否还有别的动作项
+    saveMenuActs: [...document.querySelectorAll('#saveMenu button[data-act]')]
+      .map(b => b.getAttribute('data-act')),
     chipSigned: document.getElementById('docName').classList.contains('is-signed'),
     chipAfter: getComputedStyle(document.getElementById('docName'), '::after').content,
     seals: S.seals.length,
@@ -113,7 +115,7 @@ check('未签文档不进入只读态', st.readonly === false);
 check('警告条隐藏', st.barVisible === false && st.barDisplay === 'none', 'display=' + st.barDisplay);
 check('签章按钮可用', st.signDisabled === false);
 check('无「已签章」chip 标记', st.chipSigned === false);
-check('「仅嵌入签名」可用', st.embedDisabled === false);
+check('「仅嵌入签名」已下线（菜单项不存在）', st.embedMenuExists === false);
 check('未签文档：保存可用', st.saveDisabled === false);
 check('未签文档：设置可用', st.settingsDisabled === false, 'title=' + st.settingsTitle);
 check('未签文档：撤销重做按栈深度（空栈禁用）',
@@ -153,7 +155,7 @@ check('chip ::after 渲染「已签章」', (st.chipAfter || '').indexOf('已签
 section('落章入口封禁');
 check('签章按钮 disabled', st.signDisabled === true);
 check('tooltip 改为已签章提示', st.signTitle.indexOf('已签章') >= 0, st.signTitle);
-check('「仅嵌入签名」被禁用', st.embedDisabled === true);
+check('「仅嵌入签名」已下线（菜单项不存在）', st.embedMenuExists === false);
 check('撤销按钮禁用', st.undoDisabled === true);
 check('重做按钮禁用', st.redoDisabled === true);
 check('保存按钮禁用', st.saveDisabled === true);
@@ -292,7 +294,7 @@ check('退出只读态', st.readonly === false);
 check('警告条重新隐藏', st.barVisible === false);
 check('签章按钮恢复可用', st.signDisabled === false);
 check('chip 标记移除', st.chipSigned === false);
-check('「仅嵌入签名」恢复可用', st.embedDisabled === false);
+check('「仅嵌入签名」始终不存在（换文档后也一样）', st.embedMenuExists === false);
 check('保存恢复可用', st.saveDisabled === false);
 check('设置恢复可用', st.settingsDisabled === false);
 check('设置 tooltip 复原', st.settingsTitle.indexOf('只读') < 0, st.settingsTitle);
