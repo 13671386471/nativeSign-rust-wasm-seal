@@ -53,6 +53,9 @@ md-5 = "0.10"
 aes = "0.8"
 cbc = "0.1"
 rand = "0.8"
+# RustCrypto sm2 的 SecretKey::random 需要 rand_core 0.6 的 CryptoRngCore
+# （elliptic-curve 0.13 用的是 rand_core 0.6，不是 0.8，版本不能混）
+rand_core = { version = "0.6", features = ["getrandom"] }
 # getrandom 0.2 (直接依赖)
 getrandom = { version = "0.2", features = ["js"] }
 # getrandom 0.3 被间接依赖拉入, 必须显式启用 wasm_js
@@ -65,7 +68,17 @@ console_error_panic_hook = "0.1"
 wee_alloc = "0.4"
 
 # SM2/SM3/SM4 国密算法（纯 Rust 实现）
+#
+# ⚠️ 只用 libsm 的 **SM3 和 SM4**，SM2 已换成 RustCrypto `sm2`。
+# 原因：libsm 的 SM2 在首次 `g_mul()` 时通过 lazy_static 构建
+# `g_table()` —— 32 行 × 256 列 = **8192 次 256 位椭圆曲线点乘**。
+# wasm 实测这一段要 **8483ms**，是「首次落章卡 8 秒」的唯一元凶。
+# 换 RustCrypto sm2（primeorder 窗口法，无全表预计算）后实测 **9.5ms**，快 897 倍。
+# 见 .tmp/SM2_SPIKE_RESULT.md。
 libsm = "0.6"
+
+# SM2 签名/验签 — RustCrypto 实现，无一次性预计算开销
+sm2 = { version = "0.13", features = ["arithmetic", "dsa"] }
 
 # RSA 签名（纯 Rust，WASM 兼容）— 用于真实 RSA PKCS#1v1.5 签名
 # rsa 0.9 中 pkcs8 为非可选依赖, from_pkcs8_der 默认可用, 无需额外 feature

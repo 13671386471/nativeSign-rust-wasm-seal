@@ -320,16 +320,11 @@ impl SealEngine {
                     // 经外观流 120x120 拉伸后整块印章变成实心红方块，
                     // 用户完全看不出出错，只看到「印章被一层红色盖住」。
                     // 典型触发：上传 JPEG 印章（业务里最常见的扫描件格式）。
-                    return Err(format!(
-                        "印章图片解码失败：仅支持 8 位非隔行的 PNG（当前数据 {} 字节，\
-                         魔数={}）。请改用以 PNG 格式保存的印章图片。",
-                        seal_image_bytes.len(),
-                        seal_image_bytes
-                            .iter()
-                            .take(4)
-                            .map(|b| format!("{:02X}", b))
-                            .collect::<String>()
-                    ));
+                    //
+                    // 正常情况下走不到这里 —— 落章前已由 `validate_seal_image`
+                    // 预校验过。但 `add_seal` 是 wasm 导出函数，控制台可直接绕过
+                    // 前端调，所以这里必须保留同一道报错。
+                    return Err(seal_image_decode_error(&seal_image_bytes));
                 }
             };
 
@@ -642,7 +637,6 @@ struct ImageData {
 /// 整个印章区域刷成一块实心颜色，用户完全看不出原本想盖什么。
 fn build_image_xobject(png_data: &[u8]) -> Option<ImageData> {
     let (w, h, rgba) = crate::render::decode_png_to_rgba(png_data)?;
-
     // RGBA → RGB + alpha 两个平面。
     // 不做「alpha 与白底预乘」：那是把透明变成白色的旧做法，会让印章在
     // 有色背景上出现白边。这里保留真 alpha，交给 /SMask 处理。
@@ -669,6 +663,50 @@ fn build_image_xobject(png_data: &[u8]) -> Option<ImageData> {
         data: flate_compress(&rgb),
         alpha: if has_transparency { Some(flate_compress(&alpha)) } else { None },
     })
+}
+
+/// 印章图片解码失败的统一报错文案。
+///
+/// 抽出来是因为它有**两个**使用点：真正的嵌入路径（`embed_seals_to_pdf`）和
+/// 落章前的预校验（`validate_seal_image`）。两处文案必须一致，否则用户会在
+/// 「落章」和「嵌入」两个阶段看到两套说法，无从判断到底哪一步出了问题。
+fn seal_image_decode_error(png_data: &[u8]) -> String {
+    format!(
+        "印章图片解码失败：仅支持 8 位非隔行的 PNG（当前数据 {} 字节，\
+         魔数={}）。请改用以 PNG 格式保存的印章图片。",
+        png_data.len(),
+        png_data
+            .iter()
+            .take(4)
+            .map(|b| format!("{:02X}", b))
+            .collect::<String>()
+    )
+}
+
+/// 落章前的**印章图片预校验**（请求 P 方案 C）
+///
+/// 为什么要单独做这一步：印章图片只有在真正嵌入时才会被解码，而嵌入发生在
+/// 「章已经落进内存、UI 上已经画出来」之后。此时若解码失败，就会留下一个
+/// 「界面上有、文件里没有、`signed` 还是 false」的**幽灵章** ——
+/// 它会绕过前端按钮的禁用判断（判据是 `signed`），也能被引擎的 undo/delete
+/// 删掉（判据同样是 `signed`），于是「落章即嵌入、不可撤销」的承诺全线失效。
+///
+/// 在 `AddSeal` 之前先解一次，解码不过就直接拒绝落章，从源头消灭幽灵章。
+///
+/// 返回 `Ok(())` 表示这张图可以被嵌入；`Err(原因)` 是可直接展示给用户的文案。
+pub fn validate_seal_image(png_data: &[u8]) -> Result<(), String> {
+    if png_data.is_empty() {
+        return Err("印章图片为空：请先选择或生成一枚印章".to_string());
+    }
+    match build_image_xobject(png_data) {
+        Some(img) => {
+            if img.width == 0 || img.height == 0 {
+                return Err("印章图片尺寸为 0，无法嵌入".to_string());
+            }
+            Ok(())
+        }
+        None => Err(seal_image_decode_error(png_data)),
+    }
 }
 
 /// FlateDecode 压缩 (zlib)

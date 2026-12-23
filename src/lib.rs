@@ -65,6 +65,7 @@ use wasm_bindgen::JsCast;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use web_sys;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 // ============================================================
 // 全局单例 — 引擎状态管理
 // ============================================================
@@ -1708,6 +1709,28 @@ pub async fn embed_signatures() -> Result<i32, JsValue> {
     })
 }
 
+/// 回滚所有未嵌入的章（请求 P 方案 A）
+///
+/// 前端在 `EmbedSignatures()` 抛错时调用。此时章已进内存、UI 已画出，
+/// 但 `signed` 仍是 false —— 不回滚就是一个"幽灵章"：界面有、文件没有，
+/// 却能绕过前端所有以 `signed` 为判据的禁用逻辑（撤销/删除按钮看起来禁用，
+/// 实际引擎照收）。
+///
+/// 已嵌入（`signed=true`）的章不动：它们已经是文档字节的一部分。
+///
+/// 返回被回滚的章数，调用方应随后 `refreshSeals()` 重绘。
+#[wasm_bindgen]
+pub fn rollback_unembedded_seals() -> u32 {
+    let n = with_engine(|engine| engine.doc.rollback_unembedded_seals());
+    if n > 0 {
+        web_sys::console::warn_1(
+            &format!("[rollback] 嵌入失败，已回滚 {} 枚未嵌入的章", n).into(),
+        );
+        refresh_render();
+    }
+    n as u32
+}
+
 /// 设置当前印章信息 (在调用 add_seal 之前必须调用)
 ///
 /// 由前端在用户确认印章图片和签署信息后调用,
@@ -1913,6 +1936,76 @@ pub fn sm2_verify(data: Vec<u8>, signature: Vec<u8>, pubkey_der: Vec<u8>) -> Res
 #[wasm_bindgen]
 pub fn get_sm2_pubkey() -> Vec<u8> {
     crypto::get_sm2_pubkey()
+}
+
+/// 预热加密模块 —— 把首次签名的**一次性成本从用户操作路径上挪走**
+///
+/// 【为什么需要它】
+/// `crypto::sm2_sign` 首次调用会触发 `ensure_sm2_keypair()` 的 `OnceLock`
+/// 初始化，进而走到 libsm 内部 `g_table()` 的懒初始化：
+///
+/// ```text
+/// ensure_sm2_keypair()
+///   └─ SigCtx::new() → EccCtx::new()          （本身很快）
+///   └─ ctx.new_keypair() → curve.g_mul(&sk)
+///        └─ g_mul() 内部首访 TABLE
+///             └─ lazy_static! TABLE = g_table()
+///                  └─ 32 行 × 256 列 = 8192 次 256 位点乘   ← 实测 8.4 秒
+/// ```
+///
+/// 这 8.4 秒是一次性的、wasm 实例级的。如果等用户第一次落章时才付，
+/// 表现就是「点了左键，印章 8 秒后才出现」（主线程被同步占死，连绘制都排不上）。
+///
+/// 【调用时机】
+/// 前端应在 PDFium 就绪、`init_application()` 之后立即调用一次。此时加载遮罩
+/// 还在，用户看到的是"正在初始化签名引擎"，而不是"盖章没反应"。
+///
+/// 【返回值】
+/// 返回 SM2 公钥字节数（65 表示成功）。用 `usize` 而非 `()`，让前端能判断
+/// 是否真的初始化成功 —— 失败时 JS 侧会拿到一个异常。
+///
+/// 【后续】
+/// spike 已证实换成 RustCrypto `sm2` crate 可把这段降到最后 11ms
+/// （libsm `g_table` 8483ms vs rc 9.5ms，897 倍）。届时本函数可以保留为空操作，
+/// 前端调用点不需要改。
+#[wasm_bindgen]
+pub fn warmup_crypto() -> usize {
+    let t0 = js_sys::Date::now();
+    let pubkey = crypto::get_sm2_pubkey();
+    let cost = js_sys::Date::now() - t0;
+    web_sys::console::log_1(
+        &format!(
+            "[warmup_crypto] SM2 密钥/预计算表初始化完成, 耗时 {:.0}ms, 公钥 {} 字节",
+            cost,
+            pubkey.len()
+        )
+        .into(),
+    );
+    pubkey.len()
+}
+
+/// 落章前预校验印章图片（请求 P 方案 C）
+///
+/// 参数是 base64 编码的 PNG。解码不过就直接返回错误，前端据此**拒绝落章**，
+/// 避免产生「界面上有、文件里没有、signed=false」的幽灵章。
+///
+/// 为什么不能只在嵌入时校验：嵌入发生在章已落进内存、UI 已画出之后。
+/// 那时失败只能回滚，而回滚前用户已经看到章了；更重要的是幽灵章会绕过
+/// 所有以 `signed` 为判据的守卫（前端按钮禁用、引擎 undo/delete 拒绝）。
+///
+/// 与 `embed_seals_to_pdf` 用的是**同一个** `build_image_xobject` 和**同一段**
+/// 报错文案（`seal_image_decode_error`），所以两阶段的判断绝不会出现分歧。
+#[wasm_bindgen]
+pub fn validate_seal_image(seal_image_base64: &str) -> Result<(), JsValue> {
+    let clean = if seal_image_base64.starts_with("data:") {
+        seal_image_base64.split(',').nth(1).unwrap_or("")
+    } else {
+        seal_image_base64
+    };
+    let bytes = BASE64
+        .decode(clean)
+        .map_err(|e| JsValue::from_str(&format!("印章图片 base64 解码失败: {}", e)))?;
+    seal::validate_seal_image(&bytes).map_err(|e| JsValue::from_str(&e))
 }
 
 /// SM4 CBC 加密

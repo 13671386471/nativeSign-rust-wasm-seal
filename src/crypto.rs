@@ -2,22 +2,41 @@
 //!
 //! 实现状态:
 //! - SM3: 真实现 (libsm::sm3, GM/T 0004-2012)
-//! - SM2: 真实现 (libsm::sm2::signature, GM/T 0003-2012)
+//! - SM2: 真实现 (**RustCrypto sm2**, GM/T 0003-2012)
 //! - SM4: 真实现 (libsm::sm4, CBC模式, GM/T 0002-2012)
-//! - RSA: 仍为假实现 (非国密算法, 仅用于兼容)
+//! - RSA: 真实现 (rsa crate, PKCS#1 v1.5 + SHA256)
+//!
+//! ⚠️ SM2 为什么不用 libsm：
+//! libsm 的 `g_mul()` 首次调用会通过 `lazy_static` 构建 `g_table()` ——
+//! 32 行 × 256 列 = **8192 次 256 位椭圆曲线点乘**。这在 wasm 里实测要
+//! **8483ms**（同步阻塞主线程），是「第一次落章卡 8 秒」的唯一根因。
+//! 换成 RustCrypto `sm2`（素数阶群窗口法，不做全表预计算）后首次调用 **9.5ms**，
+//! 快 897 倍。详见 `.tmp/SM2_SPIKE_RESULT.md`。
 //!
 //! ⚠️ MOCK 说明：
-//! - SM2 密钥对在首次使用时由 libsm 随机生成, 每次加载 WASM 时不同
+//! - SM2 密钥对在首次使用时由 sm2 crate 随机生成, 每次加载 WASM 时不同
 //! - 证书仍为假数据, 标记为 `FIXME: REPLACE_WITH_REAL_CERT`
 //! - 生产环境需替换为经过国家密码管理局认证的真实证书和密钥
+//!
+//! ⚠️ 签名格式：
+//! RustCrypto `sm2::dsa::Signature::to_bytes()` 返回 **64 字节裸 r||s**，
+//! 而本项目对外的 `sm2_sign` 契约是 **DER**（ASN.1 SEQUENCE { r, s }），
+//! 与原先 libsm 的 `sig.der_encode()` 一致。本模块内部负责转码，
+//! 调用方（ses.rs / pkcs7.rs / lib.rs 导出函数）无需改动。
 
 use sha2::{Sha256, Digest};
 use md5::Md5;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::sync::OnceLock;
 
-use libsm::sm2::signature::{SigCtx, Signature};
 use libsm::sm4::{Cipher as Sm4Cipher, Mode as Sm4Mode};
+
+use sm2::dsa::{
+    signature::{RandomizedSigner, Verifier},
+    Signature as Sm2Signature, SigningKey, VerifyingKey,
+};
+use sm2::elliptic_curve::sec1::ToEncodedPoint;
+use sm2::SecretKey;
 
 // ============================================================
 // 假证书数据 — 仅在开发和测试阶段使用
@@ -35,6 +54,7 @@ pub const MOCK_SM2_CERT: &str = "MFkwEwYHKoZIzj0CAQYIKoEcz1UBgi0DQgAEgLHeUjG9svZ
 /// RSA 私钥 (PKCS#8 DER, base64) — 测试密钥, 生产环境通过 set_sm2_keypair / set_sign_cert 注入真实密钥
 /// 注意: 此处的 MOCK_RSA_PRIVKEY_DER 与 ses.rs 中的为同一文件, 仅用于真实 RSA 算法演示
 pub const MOCK_RSA_PRIVKEY_DER: &[u8] = include_bytes!("../mock_data/mock_rsa_key.der");
+
 
 // ============================================================
 // SM3 哈希 (国密标准 GM/T 0004-2012) — 真实实现
@@ -83,8 +103,14 @@ pub fn md5_hex(data: &[u8]) -> String {
 }
 
 // ============================================================
-// SM2 签名与验签 (GM/T 0003-2012) — 真实实现
+// SM2 签名与验签 (GM/T 0003-2012) — RustCrypto sm2 真实现
 // ============================================================
+
+/// SM2 签名者标识（GM/T 0003-2012 推荐值）
+///
+/// 必须与 libsm 内部默认值保持一致 —— 否则 Z_A 不同，历史签名会验不过。
+/// libsm 的 `SigCtx::sign` 硬编码了同一个字符串。
+const SM2_DIST_ID: &str = "1234567812345678";
 
 /// SM2 密钥对 (pubkey: 65字节非压缩格式 0x04||x||y, seckey: 32字节)
 struct Sm2KeyPair {
@@ -92,7 +118,7 @@ struct Sm2KeyPair {
     seckey: Vec<u8>,
 }
 
-/// SM2 密钥对全局缓存 — 首次使用时由 libsm 随机生成
+/// SM2 密钥对全局缓存 — 首次使用时随机生成
 static SM2_KEYPAIR: OnceLock<Sm2KeyPair> = OnceLock::new();
 
 /// SM2 密钥对覆盖 — 生产环境通过 set_sm2_keypair 注入真实证书对应的私钥
@@ -111,10 +137,21 @@ pub fn set_sm2_keypair(pub_b64: &str, priv_b64: &str) -> Result<(), String> {
         .map_err(|_| "SM2 密钥已被设置, 不能重复设置".to_string())
 }
 
+/// 从 32 字节私钥导出 65 字节非压缩公钥（0x04 || x || y）
+fn pubkey_from_seckey(seckey: &[u8]) -> Result<Vec<u8>, String> {
+    let sk = SecretKey::from_slice(seckey)
+        .map_err(|e| format!("SM2 私钥非法: {}", e))?;
+    Ok(sk.public_key().to_encoded_point(false).as_bytes().to_vec())
+}
+
 /// 获取或生成 SM2 密钥对
 ///
-/// 优先返回注入的真实密钥 (SM2_KEYPAIR_OVERRIDE); 若未注入, 首次调用时使用 libsm
-/// 生成随机 SM2 密钥对 (sm2p256v1 曲线), 后续调用直接返回缓存。
+/// 优先返回注入的真实密钥 (SM2_KEYPAIR_OVERRIDE); 若未注入, 首次调用时随机
+/// 生成 SM2 密钥对 (sm2p256v1 曲线), 后续调用直接返回缓存。
+///
+/// 性能：RustCrypto sm2 用素数阶群窗口法，没有全表预计算，首次调用实测 9.5ms
+/// （wasm）。而原先 libsm 的 `SigCtx::new_keypair()` 会触发 `g_table()` 构建
+/// 8192 个点，实测 8483ms —— 这是「首次落章卡 8 秒」的根因，见模块头注释。
 ///
 /// ⚠️ MOCK 说明: 未注入真实密钥时, 每次加载 WASM 密钥对不同, 不具备持久性。
 /// FIXME: REPLACE_WITH_REAL_CERT — 生产环境应通过 set_sm2_keypair 加载固定 SM2 证书私钥。
@@ -123,13 +160,9 @@ fn ensure_sm2_keypair() -> &'static Sm2KeyPair {
         return kp;
     }
     SM2_KEYPAIR.get_or_init(|| {
-        let ctx = SigCtx::new();
-        let (pk, sk) = ctx.new_keypair()
-            .expect("[crypto] SM2 keypair generation failed");
-        let pubkey = ctx.serialize_pubkey(&pk, false)
-            .expect("[crypto] SM2 public key serialization failed");
-        let seckey = ctx.serialize_seckey(&sk)
-            .expect("[crypto] SM2 private key serialization failed");
+        let sk = SecretKey::random(&mut rand_core::OsRng);
+        let seckey = sk.to_bytes().to_vec();
+        let pubkey = sk.public_key().to_encoded_point(false).as_bytes().to_vec();
         Sm2KeyPair { pubkey, seckey }
     })
 }
@@ -144,12 +177,99 @@ pub fn get_sm2_seckey() -> Vec<u8> {
     ensure_sm2_keypair().seckey.clone()
 }
 
+/// 把 RustCrypto 的 64 字节裸 r||s 编码成 DER `SEQUENCE { r INTEGER, s INTEGER }`
+///
+/// 为什么必须转：项目对外契约（以及 `pdf_verify.rs`、`ses.rs`、`pkcs7.rs`、
+/// wasm 导出的 `sm2_sign`）全都按 DER 处理，这是原先 libsm `sig.der_encode()`
+/// 的输出格式。RustCrypto 的 `Signature::to_bytes()` 给的是裸拼接，直接塞进去
+/// 会让验签端解析失败。
+fn sm2_sig_raw_to_der(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() != 64 {
+        return Err(format!("SM2 签名长度异常: 期望 64 字节, 实际 {}", raw.len()));
+    }
+    let (r, s) = raw.split_at(32);
+    Ok(crate::der::sequence(&[
+        crate::der::integer_bytes(r),
+        crate::der::integer_bytes(s),
+    ]))
+}
+
+/// 把 DER `SEQUENCE { r, s }` 还原成 64 字节裸 r||s
+fn sm2_sig_der_to_raw(der: &[u8]) -> Result<Vec<u8>, String> {
+    // 不引第三方 ASN.1 解析：这里结构固定（SEQUENCE 包两个 INTEGER），
+    // 手写一个最小解析器比多拉一个依赖更可控，出错也能给出准确原因。
+    fn read_tlv(buf: &[u8], pos: usize) -> Result<(u8, usize, usize), String> {
+        if pos + 2 > buf.len() {
+            return Err("SM2 DER 截断".to_string());
+        }
+        let tag = buf[pos];
+        let first = buf[pos + 1] as usize;
+        let (len, hdr) = if first & 0x80 == 0 {
+            (first, 2usize)
+        } else {
+            let n = first & 0x7F;
+            if n == 0 || n > 2 || pos + 2 + n > buf.len() {
+                return Err("SM2 DER 长度字段非法".to_string());
+            }
+            let mut l = 0usize;
+            for i in 0..n {
+                l = (l << 8) | buf[pos + 2 + i] as usize;
+            }
+            (l, 2 + n)
+        };
+        let body = pos + hdr;
+        if body + len > buf.len() {
+            return Err("SM2 DER 内容越界".to_string());
+        }
+        Ok((tag, body, len))
+    }
+
+    let (tag, body, len) = read_tlv(der, 0)?;
+    if tag != 0x30 {
+        return Err(format!("SM2 签名 DER 首标签不是 SEQUENCE: 0x{:02X}", tag));
+    }
+    let seq_end = body + len;
+
+    let mut out = Vec::with_capacity(64);
+    let mut pos = body;
+    for _ in 0..2 {
+        let (t, b, l) = read_tlv(der, pos)?;
+        if t != 0x02 {
+            return Err(format!("SM2 签名 DER 内层不是 INTEGER: 0x{:02X}", t));
+        }
+        let mut v = &der[b..b + l];
+        // DER 正整数可能带前导 0x00 符号位，去掉后再左补零到 32 字节
+        while v.len() > 1 && v[0] == 0x00 {
+            v = &v[1..];
+        }
+        if v.len() > 32 {
+            return Err(format!("SM2 签名分量超长: {} 字节", v.len()));
+        }
+        out.extend(std::iter::repeat(0u8).take(32 - v.len()));
+        out.extend_from_slice(v);
+        pos = b + l;
+    }
+    if pos != seq_end {
+        return Err("SM2 签名 DER 尾部有多余数据".to_string());
+    }
+    Ok(out)
+}
+
 /// SM2 签名 (GM/T 0003-2012)
 ///
-/// 使用 libsm 进行真实的 SM2 椭圆曲线数字签名。
+/// 使用 RustCrypto sm2 进行真实的 SM2 椭圆曲线数字签名。
 /// 签名流程: Z_A = SM3(ID||a||b||G||P_A), e = SM3(Z_A||M),
 ///           生成随机 k, 计算 (r, s) = SM2_Sign(e, k, d_A)。
-/// 默认用户 ID 为 "1234567812345678" (GM/T 0003-2012 推荐值)。
+/// 用户 ID 固定为 "1234567812345678" (GM/T 0003-2012 推荐值)。
+///
+/// ⚠️ 必须用 `RandomizedSigner` 而不是 `Signer`：
+/// RustCrypto 的 `Signer::try_sign` 内部走 `sign_prehash_rfc6979`，k 是按
+/// RFC 6979 从（私钥 + 消息）**确定性派生**的 —— 同一对密钥签同一条消息，
+/// 每次得到的签名值完全相同（已实测确认）。
+/// 但 **GM/T 0003-2012 要求 k 随机**，确定性 k 不符合国密规范，
+/// 而且在"同一份文档多轮会签"的场景下会让不同轮次产生可关联的签名值。
+/// `RandomizedSigner::try_sign_with_rng` 会先向 rng 取 32 字节真随机数据
+/// 作为 k 的额外熵源，符合规范要求。
 ///
 /// # 参数
 /// - `data`: 待签名数据
@@ -163,19 +283,18 @@ pub fn get_sm2_seckey() -> Vec<u8> {
 /// FIXME: REPLACE_WITH_REAL_CERT — 生产环境应使用真实 CA 签发的 SM2 证书和私钥
 pub fn sm2_sign(data: &[u8], _privkey_der: &[u8]) -> Result<Vec<u8>, String> {
     let kp = ensure_sm2_keypair();
-    let ctx = SigCtx::new();
-    let sk = ctx.load_seckey(&kp.seckey)
-        .map_err(|e| format!("SM2 load seckey error: {}", e))?;
-    let pk = ctx.load_pubkey(&kp.pubkey)
-        .map_err(|e| format!("SM2 load pubkey error: {}", e))?;
-    let sig = ctx.sign(data, &sk, &pk)
-        .map_err(|e| format!("SM2 sign error: {}", e))?;
-    Ok(sig.der_encode())
+    let sk = SecretKey::from_slice(&kp.seckey)
+        .map_err(|e| format!("SM2 私钥加载失败: {}", e))?;
+    let signing_key = SigningKey::new(SM2_DIST_ID, &sk)
+        .map_err(|e| format!("SM2 SigningKey 构建失败: {}", e))?;
+    // RandomizedSigner 而非 Signer —— 见上方注释，k 必须随机
+    let sig: Sm2Signature = signing_key
+        .try_sign_with_rng(&mut rand_core::OsRng, data)
+        .map_err(|e| format!("SM2 签名失败: {}", e))?;
+    sm2_sig_raw_to_der(&sig.to_bytes())
 }
 
 /// SM2 验签 (GM/T 0003-2012)
-///
-/// 使用 libsm 进行真实的 SM2 椭圆曲线签名验证。
 ///
 /// # 参数
 /// - `data`: 原始数据
@@ -186,13 +305,16 @@ pub fn sm2_sign(data: &[u8], _privkey_der: &[u8]) -> Result<Vec<u8>, String> {
 /// `Ok(true)` 验签通过, `Ok(false)` 验签失败, `Err` 格式错误
 pub fn sm2_verify(data: &[u8], signature: &[u8], _pubkey_der: &[u8]) -> Result<bool, String> {
     let kp = ensure_sm2_keypair();
-    let ctx = SigCtx::new();
-    let pk = ctx.load_pubkey(&kp.pubkey)
-        .map_err(|e| format!("SM2 load pubkey error: {}", e))?;
-    let sig = Signature::der_decode(signature)
-        .map_err(|e| format!("SM2 signature DER decode error: {}", e))?;
-    ctx.verify(data, &pk, &sig)
-        .map_err(|e| format!("SM2 verify error: {}", e))
+    let raw = sm2_sig_der_to_raw(signature)?;
+    let sig = Sm2Signature::from_slice(&raw)
+        .map_err(|e| format!("SM2 签名值非法: {}", e))?;
+    let vk = VerifyingKey::from_sec1_bytes(SM2_DIST_ID, &kp.pubkey)
+        .map_err(|e| format!("SM2 公钥加载失败: {}", e))?;
+    match vk.verify(data, &sig) {
+        Ok(()) => Ok(true),
+        // 验签不通过是正常业务结果（数据被改/签名不匹配），不是错误
+        Err(_) => Ok(false),
+    }
 }
 
 // ============================================================

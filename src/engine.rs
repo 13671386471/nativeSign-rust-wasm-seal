@@ -1121,17 +1121,18 @@ impl DocumentEngine {
         if self.state.builtin_seal_count > 0 {
             return Err("文档自带签章，不允许删除".to_string());
         }
-        // 方案 A（落章即嵌入）下的第二道守卫：只要**当前会话落的章**里有已嵌入的，
-        // 就整体拒绝删除。理由：嵌入后签名已是 raw_data 字节的一部分，这里只做
-        // `seals.remove(idx)`、完全不碰 raw_data，删了会造成「UI 里没有、导出的
-        // PDF 里却有」，并且会作废该签名的 ByteRange。
-        // 判据必须是 `signed` 而非「有章」——否则 test/verify-undo-redo.mjs 里
-        // 「AddSeal 后立刻撤销」的正常用例会被一并拦死。
-        if self.state.seals.iter().any(|s| s.signed) {
-            return Err("已嵌入签名的印章不可删除（落章即嵌入）".to_string());
-        }
         if let Ok(idx) = note_id.parse::<usize>() {
             if idx < self.state.seals.len() {
+                // 方案 A 守卫：判据收窄到**目标这一枚**（原先是 `any(|s| s.signed)`）。
+                //
+                // 为什么必须收窄：`any()` 会让一枚异常章（嵌入失败、signed 停在
+                // false 的"幽灵章"）被别的已签章连带保护 —— 删不掉、撤不掉，
+                // 用户彻底卡死。反之，若用 `any()` 去拦，就会出现「一枚失败章
+                // 锁死全部操作」；若完全不拦，又会删掉已嵌进字节的章。
+                // 只判目标这一枚，两种极端都避免。
+                if self.state.seals[idx].signed {
+                    return Err("已嵌入签名的印章不可删除（落章即嵌入）".to_string());
+                }
                 let removed = self.state.seals.remove(idx);
                 self.state.seal_count = self.state.seals.len() as u32;
                 if self.state.selected_seal == Some(removed.id) {
@@ -1155,16 +1156,16 @@ impl DocumentEngine {
         if self.state.builtin_seal_count > 0 {
             return Err("文档自带签章，不允许删除".to_string());
         }
-        // 同 delete_note：已嵌入的章删了会让 UI 与文件字节不一致。
-        if self.state.seals.iter().any(|s| s.signed) {
-            return Err("已嵌入签名的印章不可删除（落章即嵌入）".to_string());
-        }
         let idx = self
             .state
             .seals
             .iter()
             .position(|s| s.id as i64 == id)
             .ok_or_else(|| format!("未找到印章 id={}", id))?;
+        // 同 delete_note：判据收窄到目标这一枚，避免「一枚失败章锁死全部操作」。
+        if self.state.seals[idx].signed {
+            return Err("已嵌入签名的印章不可删除（落章即嵌入）".to_string());
+        }
         let removed = self.state.seals.remove(idx);
         self.state.seal_count = self.state.seals.len() as u32;
         if self.state.selected_seal == Some(removed.id) {
@@ -1172,6 +1173,34 @@ impl DocumentEngine {
         }
         self.record_delete(idx, removed);
         Ok(1)
+    }
+
+    /// 回滚所有**未嵌入**的章，并清空撤销/重做栈（请求 P 方案 A）
+    ///
+    /// 使用场景：落章成功但 `EmbedSignatures()` 失败。此时章已进内存、UI 已画出，
+    /// 但 `signed` 还是 false —— 若放任不管就成了"幽灵章"：界面有、文件没有，
+    /// 且能绕过前端所有以 `signed` 为判据的禁用逻辑。
+    ///
+    /// 为什么不逐个 `delete_seal_by_id`：
+    /// 1. 那样会往撤销栈里塞一堆 `Delete` 记录，用户按撤销会把幽灵章又变回来；
+    /// 2. 嵌入失败往往意味着**这一批**都不能用（同一枚印章图片、同一套算法），
+    ///    逐个判断没有意义，整体回滚语义更清晰。
+    ///
+    /// 返回被回滚的章数。已嵌入（signed=true）的章**不动** —— 它们已经是
+    /// 文档字节的一部分，抹掉 UI 会造成文件有、界面没有的错位。
+    pub fn rollback_unembedded_seals(&mut self) -> usize {
+        let before = self.state.seals.len();
+        self.state.seals.retain(|s| s.signed);
+        let removed = before - self.state.seals.len();
+        self.state.seal_count = self.state.seals.len() as u32;
+        self.state.signed_count = self.state.seals.iter().filter(|s| s.signed).count() as u32;
+        // 选中 id 可能正指向刚被回滚掉的那枚。
+        self.state.selected_seal = None;
+        // 撤销/重做栈整体清空：栈里可能存着指向已回滚章的快照，
+        // 留着重做会把幽灵章重新插回列表。清空是最安全的做法。
+        self.state.undo_stack.clear();
+        self.state.redo_stack.clear();
+        removed
     }
 
     /// 记录一次"添加印章"操作, 供撤销使用 (同时清空重做栈)
@@ -1207,14 +1236,28 @@ impl DocumentEngine {
         if self.state.builtin_seal_count > 0 {
             return false;
         }
-        // 方案 A 守卫：撤销同样只改内存 states、不碰 raw_data。
-        // 一旦本会话已有章被嵌入（signed=true），撤销会把「文件里已经有的章」
-        // 从 UI 抹掉，造成下载的 PDF 里有、界面上没有的错位，同时作废 ByteRange。
-        // 判据限定 `signed`，保证 test/verify-undo-redo.mjs 中「AddSeal → Undo」
-        // 这类未嵌入的用例仍然可撤销。
-        if self.state.seals.iter().any(|s| s.signed) {
+
+        // 方案 A 守卫：**按栈顶这一步实际会动到的章**来判断，而不是一刀切
+        // `any(|s| s.signed)`。
+        //
+        // 两种判错的后果：
+        // - 用 `any()`：只要会话里有一枚已嵌入的章，任何撤销都被拦死。
+        //   用户在嵌了 A 之后再落 B（B 因故未嵌入），想撤掉 B 也做不到。
+        // - 完全不拦：撤销 `Add` 会把「文件字节里已经有的章」从 UI 抹掉，
+        //   造成下载的 PDF 里有、界面上没有的错位，同时作废其 ByteRange。
+        //
+        // 正确做法是看栈顶这一步动到的那枚章是否 signed，只拦它。
+        let top_op_hits_signed = match self.state.undo_stack.last() {
+            Some(SealOp::Add(i, _)) => {
+                self.state.seals.get(*i).map_or(false, |s| s.signed)
+            }
+            Some(SealOp::Delete(_, seal)) => seal.signed,
+            None => false,
+        };
+        if top_op_hits_signed {
             return false;
         }
+
         if let Some(op) = self.state.undo_stack.pop() {
             match op {
                 SealOp::Add(i, seal) => {

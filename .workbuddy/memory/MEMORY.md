@@ -134,16 +134,72 @@ wasm-pack build --target web --out-dir pkg --out-name dianju_wasm_seal
   Rust 侧**不要**再挂 keydown，否则两处同时触发。
 - **落章即嵌入**：`window.SelectPoint` 落章成功后立即 `p.EmbedSignatures()`；成功保持
   `S.selecting = true`（才能连续点），只有失败/被拒才 `cancelPick()`。
-- **已嵌入 → 禁撤销/删除**：`undo()` / `delete_note()` / `delete_seal_by_id()` 三处判据必须是
-  `seals.iter().any(|s| s.signed)`，**不能**写成「有章就禁」——`verify-undo-redo.mjs`
-  测的是未嵌入章的可撤销性，写成「有章」会 39 项全崩。
-  `seal_menu.rs` 的 `deletable` 同步加这个条件。
-- 原因：`undo`/`delete` 只做 `seals.remove(i)`、**完全不碰 `raw_data``，而签名已成字节一部分。
+- **已嵌入 → 禁撤销/删除**：`undo()` / `delete_note()` / `delete_seal_by_id()` 三处判据
+  **已从 `any(|s| s.signed)` 收窄为「只判目标这一枚」**（见下方「幽灵章」章节）——
+  原先的 `any()` 会让一枚失败章锁死全部操作。**不能**写成「有章就禁」，
+  `verify-undo-redo.mjs` 测的是未嵌入章的可撤销性，写成「有章」会 39 项全崩。
+  `seal_menu.rs` 的 `deletable` 仍用 `any()`（右键菜单整体隐藏，语义正确）。
+- 原因：`undo`/`delete` 只做 `seals.remove(i)`、**完全不碰 `raw_data`**，而签名已成字节一部分。
   允许的话会出现「UI 没有、导出 PDF 有」，并作废该签名的 ByteRange。
 - **保存菜单已删「仅嵌入签名」**（`data-act="embed"` + `msep` + `embedOnly()` +
   `setEmbedSignatureMenu()`），但 `lib.rs::embed_signatures` 导出**保留**。
 - 实测单章增量 **≈5.9KB**、`%%EOF` 每次严格 +1（证明每次点击都在增量嵌入）。
 - 验证 `test/verify-continuous-seal.mjs` 44/44。
+
+## ⚡ 首次落章卡 8 秒 = libsm g_table 预计算（2026-12-23 已彻底修复）
+**根因（唯一）**：`crypto::ensure_sm2_keypair()` 首调 → libsm `EccCtx::g_mul()` 首次访问
+`lazy_static! TABLE` → `g_table()` 构建 **32×256 = 8192 次 256 位点乘**（ecc.rs:35），wasm 实测 **8483ms**。
+`SelectPoint` 里 `await EmbedSignatures()` 同步阻塞主线程，`refreshSeals()` 排在后面 → 印章画不出来。
+
+**排除项**：loadDocument 197ms、`build_pdf_version` 三轮重建共 22ms、AddSeal 含重渲染 69ms、
+SM3 0.06ms/次、libsm 稳态点乘 0.01ms。8.7 秒全在 `fill_pkcs7_signatures()` 之后的签名构建里。
+
+**修复（两层，都已落地）**
+1. **预热** `lib.rs::warmup_crypto()` → 在 `index.html` 里**必须于 `init_application` 之前**调用
+   （遮罩还在时做，否则用户看到"点了没反应"）。失败只 warn 不阻塞。
+2. **换 crate（治本）**：SM2 从 libsm 换成 RustCrypto **`sm2 = "0.13"`**
+   （features `arithmetic`, `dsa`；另需 `rand_core = "0.6"`，elliptic-curve 0.13 用的是 0.6，
+   与项目的 rand 0.8 **不是同一版本线**）。首次 9.5ms vs libsm 8483ms = **897 倍**。
+   落地后预热 **13224ms → 5~6ms**，首次落章+嵌入稳定 100~170ms。
+   libsm 仅保留给 **SM3 / SM4**。
+
+**⚠️ 换 SM2 库的两个必查点**
+- **签名格式**：`sm2::dsa::Signature::to_bytes()` 是 **64 字节裸 r||s**，而项目对外契约是 **DER**
+  `SEQUENCE{r,s}`（原 libsm `der_encode()` 格式）。`crypto.rs` 已加
+  `sm2_sig_raw_to_der()` / `sm2_sig_der_to_raw()` 手写双向转码，调用方零改动。
+  **忘转 = 验签端静默失败**。
+- **k 必须随机**：`signature::Signer::try_sign` 走 **RFC6979 确定性 k**，实测同一消息签三次
+  结果完全相同 → **不符合 GM/T 0003-2012**，多轮会签还会泄漏可关联性。
+  必须用 **`RandomizedSigner::try_sign_with_rng(&mut OsRng, data)`**。
+- distid 必须保持 `"1234567812345678"`（与 libsm 默认一致）。
+- 验证：`tools/verify_sm2_swap.cjs` 14/14（含 DER 结构、往返验签、篡改拒绝、随机性、性能）；
+  `test/verify-warmup-e2e.mjs` 4/4。
+
+## 🔒 「幽灵章」：嵌入失败导致守卫全线失效（2026-12-23 已按 A+C 修复）
+**根因链**：`AddSeal` 成功 → 章进内存且 UI 已画出 → `EmbedSignatures()` 抛错 →
+`SelectPoint` 的 catch 只 toast **不回滚** → `signed` 停在 false → 前端 `hasEmbeddedSeal()`
+与引擎 undo/delete 守卫（判据都是 `signed`）**全部放行** → 界面有、文件没有、还能撤销删除。
+
+**方案 C（源头拦截）**：`seal.rs::validate_seal_image()` + `lib.rs` 同名 wasm 导出 +
+`index.html::confirmSeal()` 在 `SetCurrentSealInfo` 之前调用。报错文案与嵌入路径
+**共用 `seal_image_decode_error()`**，两阶段判断不会分歧。
+
+**方案 A（事后兜底）**：`engine.rs::rollback_unembedded_seals()` =
+`retain(|s| s.signed)` + `selected_seal=None` + **清空 undo/redo 双栈**
+（不清的话重做会把幽灵章插回来）。`lib.rs` 同名导出，`SelectPoint` 的 catch 里调用。
+
+**守卫收窄（关键）**：`delete_note` / `delete_seal_by_id` 只判**目标这一枚**；
+`undo()` 看**栈顶操作实际动到的那枚**（`Add(i,_)` 查 `seals[i]`，`Delete(_,seal)` 查 `seal`）。
+前端 `hasEmbeddedSeal()` **故意保留 `some()`**（按钮灰掉比"点了才被拒"体验好）——
+不会错位是因为失败即回滚，稳态下不存在「既有已嵌入章、又有未嵌入章」。
+- 验证：`test/verify-embed-guard.mjs` 17/17。
+
+## ⚠️ 本机原生 Rust 测试完全不可用
+- GNU 工具链：`cargo test` → `error calling dlltool 'dlltool.exe': program not found`
+- MSVC：`link.exe` 被解析成 GNU coreutils 的 `link`，报 `extra operand`，且缺 VS C++ build tools
+- **验证一律走 `wasm-pack build --target nodejs --out-dir pkg_node` + Node 脚本**
+- spike 绕开 wasm-bindgen 的办法：裸 `#[no_mangle] extern "C"` + Node `WebAssembly.instantiate`，
+  用 Proxy 兜住 `__wbindgen_placeholder__` 占位 import
 
 ## 待办 / 已知缺口
 - 证书仍是 Mock 自签（`mock_data/mock_ec_key.der`），接 CA/UKey 时才替换
@@ -152,3 +208,5 @@ wasm-pack build --target web --out-dir pkg --out-name dianju_wasm_seal
 - 黄色警告条文字居中（方案已给，待确认）
 - 默认缩放「适应宽度」：上轮声称已完成但**实际未落盘**，`index.html` 仍是旧的
   「适应页面 + 差异<8% 保持 100%」逻辑，`zoomMode` 仍为 `'page'`，待补做
+- `test/verify-gm.mjs`（缺 `_probe_gm.pdf`）与 `test/verify-sun-verify.mjs`
+  （缺 `_probe_sun.pdf`）长期失效，**全仓库没有任何脚本生成这两个 fixture**

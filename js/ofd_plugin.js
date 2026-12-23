@@ -161,6 +161,24 @@ function createOFDPlugin(wasmModule) {
     return mod.embed_signatures();
   }
 
+  /** 回滚所有未嵌入的章（嵌入失败时用），返回被回滚的章数 */
+  function RollbackUnembeddedSeals() {
+    return mod.rollback_unembedded_seals();
+  }
+
+  /**
+   * 落章前预校验印章图片（base64 PNG）。
+   * 解码不过会抛异常 —— 调用方据此拒绝落章，避免产生"界面上有、文件里没有"的幽灵章。
+   */
+  function ValidateSealImage(sealImageBase64) {
+    return mod.validate_seal_image(sealImageBase64);
+  }
+
+  /** 预热加密模块（SM2 密钥/预计算表），应在引擎初始化早期调用一次 */
+  function WarmupCrypto() {
+    return mod.warmup_crypto();
+  }
+
   async function GetSesInfo() {
     return mod.get_ses_info();
   }
@@ -603,6 +621,9 @@ function createOFDPlugin(wasmModule) {
     GetDocumentData,
     SetSignConfig,
     EmbedSignatures,
+    RollbackUnembeddedSeals,
+    ValidateSealImage,
+    WarmupCrypto,
     GetSesInfo,
     BuildSesSeal,
   };

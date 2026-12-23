@@ -1074,6 +1074,34 @@
       }
 
       // spinnerId / screenId / statusId —— 引擎会用前两个切换显示状态
+      //
+      // ⚠️ warmup_crypto 必须在 init_application **之前**调用。
+      //    init_application 会把 spinner 隐藏、把画布显示出来；一旦遮罩没了，
+      //    这段 8 秒的同步计算就会表现为「页面卡死/点了没反应」。
+      //    放在遮罩还在的时候做，用户看到的是「正在初始化签名引擎…」。
+      //
+      //    慢的原因不是密钥本身，是 libsm 内部的 g_table()：32 行 × 256 列
+      //    = 8192 次 256 位椭圆曲线点乘，由 lazy_static 在首次 g_mul() 时构建。
+      //    spike 实测：libsm 8483ms vs RustCrypto sm2 9.5ms（897 倍），
+      //    换 crate 后这里会变成瞬时，调用点不用改。
+      var statusEl = document.getElementById('status');
+      if (statusEl) statusEl.textContent = '正在初始化签名引擎…';
+      if (typeof wasmBindings.warmup_crypto === 'function') {
+        try {
+          var tWarm = performance.now();
+          var pkLen = wasmBindings.warmup_crypto();
+          console.log('[boot] 签名引擎预热完成，耗时 ' +
+            (performance.now() - tWarm).toFixed(0) + 'ms, 公钥 ' + pkLen + ' 字节');
+        } catch (warmErr) {
+          // 预热失败不阻塞启动：真到落章时还会再试一次（那次可能成功）。
+          // 只记录，不弹窗 —— 用户此刻正盯着加载遮罩，报错也没法处理。
+          console.warn('[boot] ⚠️ 签名引擎预热失败，落章时重试:', warmErr && warmErr.message);
+        }
+      } else {
+        console.warn('[boot] warmup_crypto 未导出（wasm 版本较旧）');
+      }
+
+      if (statusEl) statusEl.textContent = '正在初始化界面…';
       wasmBindings.init_application('spinner', 'screen', 'status');
       console.log('[boot] 引擎初始化完成，版本:', wasmBindings.version());
 
@@ -1449,7 +1477,13 @@
   //
   // 判据只认 `signed`（该章确实已进字节），不能写成「有章就禁」：
   // 否则「AddSeal 后立刻撤销」这类尚未嵌入的常规用例会被一并拦死。
-  // 引擎侧 undo/delete_note/delete_seal_by_id 有同样的兜底守卫。
+  //
+  // ⚠️ 注意前端与引擎在这里**故意不完全对称**：
+  //    前端用 `some()`（只要有一枚已嵌入就整体禁用），引擎侧已收窄成
+  //    「只拦本次操作实际动到的那一枚」。前端更保守是对的 —— 按钮灰掉比
+  //    「点了才被拒」体验好。之所以不会出现「引擎允许而按钮禁用」的错位，
+  //    是因为方案 A 落章即嵌入，嵌入失败会立刻走 RollbackUnembeddedSeals()
+  //    回滚，稳态下不存在「既有已嵌入章、又留着未嵌入章」的组合。
   // ============================================================
   function hasEmbeddedSeal() {
     return S.seals.some(function (s) { return !!s.signed; });
@@ -2177,6 +2211,22 @@
       b64 = dataUrl.split(',')[1];
     }
 
+    // ── 预校验印章图片（方案 C）──
+    // 嵌入阶段才解码的话，失败时章已经落进内存、UI 上已经画出来了，
+    // 只能回滚 —— 而回滚本身就是一次可见的闪动。
+    // 在进门之前先问一次，图片不行就直接挡在门外，用户连落章模式都不进。
+    // 校验用的是和嵌入完全相同的解码器与报错文案，两边判断绝不会分歧。
+    try {
+      var pv = plugin();
+      if (typeof pv.ValidateSealImage === 'function') {
+        pv.ValidateSealImage(b64);
+      }
+    } catch (valErr) {
+      console.error('[seal] 印章图片预校验未通过:', valErr);
+      toast('印章图片不可用：' + (valErr && valErr.message ? valErr.message : valErr));
+      return;
+    }
+
     try {
       var p = plugin();
       p.SetCurrentSealInfo(sealName, b64, signerName, S.cfg.algorithm);
@@ -2248,11 +2298,28 @@
         // ── 落章即嵌入（方案 A）──
         // 落章后立刻把这一枚写入文档字节，不等用户点“保存”。
         // 嵌入成功后 byte_range / pkcs7 会随 refreshSeals 回填，右键“验证”立即可用。
+        //
+        // 嵌入失败必须**回滚**，否则会留下"幽灵章"：章在内存里、UI 上画着，
+        // 但 signed 仍是 false。而前端按钮禁用、引擎 undo/delete 拒绝的判据
+        // 全都只看 signed —— 幽灵章能一路绕过，用户按撤销/删除看似被禁用，
+        // 实际引擎照收，于是"落章即嵌入、不可撤销"的承诺就当没说过。
         try {
           await p.EmbedSignatures();
         } catch (e) {
-          console.error('[落章] 嵌入签名失败:', e);
-          toast('落章成功，但嵌入签名失败：' + (e && e.message ? e.message : e));
+          console.error('[落章] 嵌入签名失败，回滚本次落章:', e);
+          keepSelecting = false;
+          try {
+            // Rust 侧：移除所有未嵌入的章 + 清空撤销/重做栈（避免重做把幽灵章插回）
+            var rolledBack = p.RollbackUnembeddedSeals();
+            console.warn('[落章] 已回滚 ' + rolledBack + ' 枚未嵌入的章');
+          } catch (rbErr) {
+            console.error('[落章] 回滚失败:', rbErr);
+          }
+          await refreshSeals();
+          syncHistoryUI();
+          toast('落章失败：印章未能嵌入文档（' +
+            (e && e.message ? e.message : e) + '），已回滚');
+          return;   // 已处理完毕，不再往下走成功分支
         }
         await refreshSeals();
         toast('已落章并嵌入签名（可继续左键落章，右键结束）');
