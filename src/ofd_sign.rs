@@ -410,8 +410,34 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
 
     // 下一个可用的资源 ID / 对象 ID。
     // OFD 的 ID 在 Document.xml 的 <MaxUnitID> 之下全局唯一，注释与内容共享同一个 ID 空间。
-    // 取不到 MaxUnitID 时用一个够大的兜底值，避免与正文对象 ID 撞号。
-    let mut next_id = read_max_unit_id(&doc_xml_data).unwrap_or(1000) + 1;
+    //
+    // ## 起点必须取「实际已用 ID 的最大值 + 1」，不能取 `MaxUnitID` + 1
+    //
+    // 本引擎会把 `MaxUnitID` **一次性预留**很大（见 `MAX_UNIT_ID_RESERVE`）。若拿它
+    // 当起点，预留出来的空间会被当成已用，ID 一路虚涨且每次签署都不同 —— 直接把
+    // `Document.xml` 变成一个每次都变的文件，等于自毁 `References` 保护。
+    //
+    // 扫描真实 ID 后，起点就是确定的：同一个包无论嵌几次，起点都相同。
+    let max_used_id = scan_used_ids(&files);
+    let mut next_id = max_used_id + 1;
+
+    // `MaxUnitID` 的目标值 —— **必须保证同一个包多次签署时结果不变**。
+    //
+    // 判定逻辑：
+    //   · 已声明的上界 ≥ 本次所需（`max_used + 3×章数`）→ **原样用已声明值，不动文件**
+    //   · 不够 → 一次性跳到 `所需 + 预留额度`
+    //
+    // 之所以要「够用就不动」，是因为 `Document.xml` 在每枚章的 `References` 里：
+    // 只要它变一次，前面所有签名的 `CheckValue` 就全部作废。
+    // 也**不能**每次都在已声明值上再叠一次预留 —— 那样上界会永远单调增长，
+    // 等于每次都改文件。
+    let declared_max_id = read_max_unit_id(&doc_xml_data).unwrap_or(0);
+    let needed_max = max_used_id.saturating_add(IDS_PER_SEAL * seals.len() as u32);
+    let max_unit_target = if declared_max_id >= needed_max {
+        declared_max_id
+    } else {
+        needed_max.saturating_add(MAX_UNIT_ID_RESERVE)
+    };
 
     // 每枚章待生成签名的元数据：签名在 3k 统一生成（因为要等 Document.xml 定稿）
     struct SignMeta<'a> {
@@ -566,15 +592,22 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
         )?;
     }
 
-    // 3j. 补齐 Document.xml 的 <MaxUnitID>
+    // 3j. 确保 Document.xml 的 <MaxUnitID> 覆盖本次用到的 ID
     //
-    // 原文件可能根本没有这个节点（sample.ofd 就没有）。我们新取的 ID 从
-    // max(已有 MaxUnitID, 1000) + 1 起，补写之后阅读器才知道 ID 上界。
+    // ## 【时序关键】这里必须写「预留后的固定目标值」`max_unit_target`，
+    // 不能写 `next_id`
+    //
+    // 写 `next_id` 会让 `MaxUnitID` 精确等于本次用量 —— 下一枚章再多用 3 个 ID，
+    // 上界就要跟着涨，`Document.xml` 于是**每落一枚章都变**。而它在每枚章的
+    // `References` 里，一变就把前面所有签名作废（用户看到「先盖的章验证失败」）。
+    //
+    // 写固定的 `max_unit_target` 后，同一次会话内多次落章不再改动本文件：
+    // 首次把 162 → 1162，之后恒为 1162。
     {
         let doc_path = format!("{}/Document.xml", doc_root);
         if let Some(doc_bytes) = files.get(&doc_path).cloned() {
             let doc = String::from_utf8_lossy(&doc_bytes).to_string();
-            if let Some(updated) = ensure_max_unit_id(&doc, next_id) {
+            if let Some(updated) = ensure_max_unit_id(&doc, max_unit_target) {
                 files.insert(doc_path, updated.into_bytes());
             }
         }
@@ -868,6 +901,64 @@ fn seal_png_bytes(seal: &PlacedSeal) -> Option<(Vec<u8>, u32, u32)> {
     Some((png, w, h))
 }
 
+/// 每次签署至少消耗的 ID 个数（图片资源 + 外观对象 + 注释各一个）
+const IDS_PER_SEAL: u32 = 3;
+
+/// `MaxUnitID` 一次性预留的 ID 额度
+///
+/// ## 为什么必须预留
+///
+/// `MaxUnitID` 是「文档内已用 ID 的上界」。若每落一枚章都按实际用量把上界抬高 3，
+/// 那么 **`Document.xml` 每落一枚章都会变** —— 而 `Document.xml` 在每枚章的
+/// `References` 保护列表里。后果是：第 1 枚章签完后，第 2 枚章把 `Document.xml`
+/// 的 `MaxUnitID` 一改，第 1 枚章的 `CheckValue` 立刻作废，任何验签器都判
+/// 「签名后文档已被修改」。用户看到的就是「先盖的章永远验证失败」。
+///
+/// 预留一次之后，后续落章只在额度内耗尽，`Document.xml` 不再变动。
+/// 1000 按每枚 3 个 ID 算够 333 枚章；耗尽后会再预留一次。
+const MAX_UNIT_ID_RESERVE: u32 = 1000;
+
+/// 扫描包内**实际已被占用**的最大数字 ID
+///
+/// `MaxUnitID` 只在 `Document.xml` 里声明一个上界，而且可能被本引擎预留成远大于
+/// 实际用量的值。若直接拿它当「下一个可用 ID」的起点，预留出来的空间会被当成
+/// 已用，ID 一路虚涨。因此必须**扫真正的 ID**：
+///
+/// - 扫所有 `.xml`（含各页 `Content.xml`、`Annotation.xml`、`DocumentRes.xml`）
+/// - 匹配 `ID="123"` / `ID='123'`，覆盖 `ID` 与 `ResourceID` 两种属性
+///   （后者也占同一个 ID 空间）
+/// - 解析不出数字的（如签名 ID `s0`、图层 ID `L1`）自动跳过
+fn scan_used_ids(files: &std::collections::HashMap<String, Vec<u8>>) -> u32 {
+    let mut max_id = 0u32;
+    for (name, data) in files.iter() {
+        if !name.to_lowercase().ends_with(".xml") {
+            continue;
+        }
+        let Ok(xml) = std::str::from_utf8(data) else {
+            continue;
+        };
+        for pat in ["ID=\"", "ID='"] {
+            let quote = match pat.as_bytes().last() {
+                Some(q) => *q as char,
+                None => continue,
+            };
+            let mut pos = 0usize;
+            while let Some(p) = xml[pos..].find(pat) {
+                let start = pos + p + pat.len();
+                let rest = &xml[start..];
+                let end = rest.find(quote).unwrap_or(0);
+                if end > 0 {
+                    if let Ok(n) = rest[..end].trim().parse::<u32>() {
+                        max_id = max_id.max(n);
+                    }
+                }
+                pos = start + end.max(1);
+            }
+        }
+    }
+    max_id
+}
+
 /// 从 `Document.xml` 读 `<MaxUnitID>`
 ///
 /// OFD 规定文档内所有对象 ID 共享一个 ID 空间，`<MaxUnitID>` 是已用的最大值。
@@ -992,6 +1083,12 @@ fn collect_extra_refs(
         if skip.contains(path) {
             continue;
         }
+        // 【关键】后续落章**必然追加**的结构文件，不进保护范围。
+        // 详见 `is_always_appended_by_later_seals` —— 不排除它们，
+        // 第 2 枚章一落，第 1 枚章的摘要立刻作废（用户看到「先盖的章验证失败」）。
+        if is_always_appended_by_later_seals(doc_root, path) {
+            continue;
+        }
         // 签名目录（Sign_N/*）不进摘要：`SignedValue.dat` 是签名值本身，
         // `Signature.xml` 正在构建中，`Seal.esl` 的公钥证书已随 SES 内嵌。
         // 把它们列进 References 会形成自引用，且标准也只要求保护文档内容。
@@ -1010,6 +1107,44 @@ fn collect_extra_refs(
     // 顺序稳定，便于复现与比对
     refs.sort_by(|a, b| a.0.cmp(&b.0));
     refs
+}
+
+/// 后续落章**必然追加**内容的结构文件 —— 不进任何一枚章的保护列表
+///
+/// ## 为什么必须排除（「先盖的章永远验证失败」的根因）
+///
+/// 本项目是「落一枚章嵌一次」。盖第 2 枚章时，必然要追加这三类内容：
+///
+/// | 文件 | 为什么必被追加 |
+/// |---|---|
+/// | `Annotations.xml` | 页注释入口，新落章要补 `PageID → FileLoc` 映射 |
+/// | `Pages/Page_N/Annotation.xml` | 每枚章都追加一条 `Type="Stamp"` 注释 |
+/// | `DocumentRes.xml` | 每枚章都要注册一张新图片资源 |
+///
+/// 若把它们签进 `References`，第 2 枚章一落，第 1 枚章的 SM3 立刻不符，
+/// 任何合规验签器都判「签名后文档已被修改」（`GB/T 33476.3` 7.2 验章流程）。
+/// 实测：`Sign_0` 11 项里恰有这 3 项不符，`Sign_1` 12 项全对。
+///
+/// ## 标准依据
+///
+/// `GB/T 33190-2016` 18.1 明确：**「当允许下次继续添加签名时，该文件不会被包含到
+/// 本次签名的保护文件列表（References）中」**。会签场景就是要让这些「后续必然追加」
+/// 的文件脱离保护范围 —— 这是标准授权的做法，不是偷工减料。
+///
+/// **代价（必须知情）**：这几项不签之后，「把章挪到别处」这类篡改无法靠摘要查出。
+/// 要兼顾需双层签名（首章不封口 + 末章封口全包），属后续增强。
+fn is_always_appended_by_later_seals(doc_root: &str, path: &str) -> bool {
+    if path == format!("{}/Annotations.xml", doc_root) {
+        return true;
+    }
+    // 各页的注释文件：`{doc_root}/Pages/**/Annotation.xml`
+    if path.starts_with(&format!("{}/Pages/", doc_root)) && path.ends_with("/Annotation.xml") {
+        return true;
+    }
+    if path == format!("{}/DocumentRes.xml", doc_root) {
+        return true;
+    }
+    false
 }
 
 /// 生成一个 `<Annot Type="Stamp">` 片段
@@ -2107,5 +2242,99 @@ mod tests {
             out.contains("    <Signatures>Doc_0/Signs/Signatures.xml</Signatures>\r\n"),
             "缩进应 4 空格、行尾应 CRLF: {out:?}"
         );
+    }
+
+    /// 后续落章必然追加的三类文件必须被排除出 References
+    ///
+    /// 若它们进了保护列表，第 2 枚章一落就会把第 1 枚章判成「文档已修改」。
+    #[test]
+    fn test_exclude_always_appended_files() {
+        let root = "Doc_0";
+        // 必被追加 → 必须排除
+        for p in [
+            "Doc_0/Annotations.xml",
+            "Doc_0/DocumentRes.xml",
+            "Doc_0/Pages/Page_1/Annotation.xml",
+            "Doc_0/Pages/Page_1/Annotation.xml",
+        ] {
+            assert!(
+                is_always_appended_by_later_seals(root, p),
+                "{p} 应被排除（后续落章必然追加它）"
+            );
+        }
+        // 不会因“再落一枚”而变 → 必须保留保护
+        for p in [
+            "Doc_0/Document.xml",
+            "Doc_0/Pages/Page_1/Content.xml",
+            "Doc_0/Res/Seal_0.png",
+            "Doc_0/PublicRes.xml",
+            "Doc_0/Res/font_1.otf",
+        ] {
+            assert!(
+                !is_always_appended_by_later_seals(root, p),
+                "{p} 不应被排除（后续落章不会改它）"
+            );
+        }
+    }
+
+    /// `collect_extra_refs` 不得把三类“必追加”文件收进 References
+    #[test]
+    fn test_collect_extra_refs_skips_volatile() {
+        let mut files: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        files.insert("Doc_0/Document.xml".into(), b"<Document/>".to_vec());
+        files.insert("Doc_0/Annotations.xml".into(), b"<Annotations/>".to_vec());
+        files.insert("Doc_0/DocumentRes.xml".into(), b"<Res/>".to_vec());
+        files.insert("Doc_0/Pages/Page_1/Content.xml".into(), b"<Page/>".to_vec());
+        files.insert("Doc_0/Pages/Page_1/Annotation.xml".into(), b"<PageAnnot/>".to_vec());
+        files.insert("Doc_0/Res/Seal_0.png".into(), b"png".to_vec());
+        files.insert("Doc_0/Signs/Sign_0/Signature.xml".into(), b"<Signature/>".to_vec());
+        files.insert("OFD.xml".into(), b"<OFD/>".to_vec());
+
+        let refs = collect_extra_refs(&files, "Doc_0", "Doc_0/Pages/Page_1/Content.xml");
+        let paths: Vec<&str> = refs.iter().map(|(p, _)| p.as_str()).collect();
+
+        assert!(
+            paths.contains(&"/Doc_0/Res/Seal_0.png"),
+            "印章图片本体应受保护: {paths:?}"
+        );
+        for bad in [
+            "/Doc_0/Annotations.xml",
+            "/Doc_0/DocumentRes.xml",
+            "/Doc_0/Pages/Page_1/Annotation.xml",
+        ] {
+            assert!(!paths.contains(&bad), "{bad} 不该进 References: {paths:?}");
+        }
+        // 调用方已单独签的两个，以及签名目录、OFD.xml 都不该重复出现
+        for bad in [
+            "/Doc_0/Document.xml",
+            "/Doc_0/Pages/Page_1/Content.xml",
+            "/Doc_0/Signs/Sign_0/Signature.xml",
+            "/OFD.xml",
+        ] {
+            assert!(!paths.contains(&bad), "{bad} 不该进 References: {paths:?}");
+        }
+    }
+
+    /// `scan_used_ids` 要能认出真实占用，且忽略非数字 ID（`s0` / `L1`）
+    #[test]
+    fn test_scan_used_ids() {
+        let mut files: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        files.insert(
+            "Doc_0/Pages/Page_1/Content.xml".into(),
+            br#"<Page ID="1"><ContentLayer ID="L1"><TextObject ID="162"/></ContentLayer></Page>"#
+                .to_vec(),
+        );
+        files.insert(
+            "Doc_0/Signs/Signatures.xml".into(),
+            br#"<Signatures><Signature ID="s7"/></Signatures>"#.to_vec(),
+        );
+        files.insert(
+            "Doc_0/DocumentRes.xml".into(),
+            br#"<Res><MultiMedia ID="105"><MediaFile>a.png</MediaFile></MultiMedia></Res>"#.to_vec(),
+        );
+        // 非 XML 不参与扫描
+        files.insert("Doc_0/Res/Seal_0.png".into(), b"ID=\"99999\"".to_vec());
+
+        assert_eq!(scan_used_ids(&files), 162, "应取所有 XML 里最大的数字 ID");
     }
 }
