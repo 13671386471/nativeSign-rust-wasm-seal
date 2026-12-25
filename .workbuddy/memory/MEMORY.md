@@ -143,8 +143,22 @@ Acrobat 不认），第二签起不写（ISO 要求唯一）。P 默认 **2**（
 - 验证：`verify-seal-follow.mjs` 28/28；`diag-follow-match.mjs` 预览 vs 真实落章偏差
   **≤0.5px**。**这条是功能成立的唯一硬指标**
 
+## ✅ PDF 验签算法分派（2026-12-25 已修）
+⚠️ **曾误记「SM2 分支未实现」——那是错的**，SM2 早就通了。真问题是**分派维度**：
+原按**摘要**选验签器（SHA1/SHA256→RSA，SM3→SM2），导致 **EC(P-256)+SHA256 被送进
+`verify_rsa`** → 解析失败 → 报「签名无效」（实为不支持 ECDSA，**方向性误判**）。
+- 改 `enum SigAlg {Rsa,Sm2,Ecdsa,Unknown}` + `classify_sig_alg()`，**按
+  `signatureAlgorithm` 分派**；不认识的一律 `signature_checked=false`（→「未知」而非
+  「无效」）
+- `sm2_point_from_spki()` **必须校验曲线 OID == sm2p256v1**：SM2 与 P-256 点长度相同
+  （都 65B 非压缩），只看长度会让 P-256 公钥静默去验 SM2 签名
+- `extract_content()` 补 `o1 == 0` + `b1 <= a2`（防"文件头没人签"）；**但绝不要求
+  `o2+l2 == len`** —— 它验的可能是非末签，卡这个会把正常多签全判无效
+- 验证：`verify-pdf-sm2.mjs` **18/18**（关键：断言「篡改后必报无效」，证明算法真在算）
+
 ## 待办 / 已知缺口
-- `pdf_verify.rs` 补 SM2 分支（P1-2）：`OID_SM3` 已定义但落 `else { false }` **静默返 false**
+- **ECDSA（P-256 等）无实现**：`SigAlg::Ecdsa` 只置 `signature_checked=false`，
+  报「暂不支持」。若客户有 ECDSA 证书需求，需加 `p256` + `ecdsa` 依赖
 - **重叠章命中顺序反了**：`compute_seal_hit` 正序先命中即返回，绘制却后画在上（未修）
 - 证书仍 Mock 自签；「适应宽度」未落盘（`zoomMode` 仍 `'page'`）；`save_to` 仍空实现
 - 待人工验证：`.tmp/for-foxit-one-seal.ofd` 在福昕是否出现「管理数字签名」

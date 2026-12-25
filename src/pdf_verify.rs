@@ -40,6 +40,75 @@ const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01
 const OID_SM3: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x11];
 /// id-ecPublicKey（SubjectPublicKeyInfo 算法标识）
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+/// SM2 推荐曲线 sm2p256v1：1.2.156.10197.1.301
+const OID_SM2_CURVE: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x82, 0x2d];
+
+/// 从 `SignerInfo` 的 `signatureAlgorithm` 读出的**签名算法族**
+///
+/// # 为什么要按签名算法分派，而不是按摘要算法
+///
+/// 原实现是 `if digest_oid == SHA1/SHA256 { verify_rsa() } else if digest_oid ==
+/// SM3 { verify_sm2() }` —— 用**摘要**决定**签名**怎么验，这是错的：
+///
+/// | 证书公钥 | 摘要 | 原实现走到 | 结果 |
+/// |---|---|---|---|
+/// | RSA      | SHA256 | verify_rsa | ✅ 正确 |
+/// | EC(SM2)  | SM3    | verify_sm2 | ✅ 正确 |
+/// | **EC(P-256)** | **SHA256** | **verify_rsa** | ❌ **报「签名无效」** |
+/// | **EC(P-256)** | **SHA1**   | **verify_rsa** | ❌ **报「签名无效」** |
+///
+/// 后两行是真实存在的组合（ECDSA-with-SHA256 是国际通用写法，本仓库
+/// `mock_data/mock_ec_cert.der` 就是 P-256 + ecdsa-with-SHA256）。
+/// 拿 RSA 公钥解析器去解析 EC 公钥必然失败 → `signature_ok=false` →
+/// 界面显示红色「签名无效 · 签名数据可能已被篡改」。
+///
+/// 这是**方向性错误**：把「我们不支持这个算法」说成了「这份文件被篡改了」。
+/// 用户会去怀疑文件，而真正的问题是缺一个算法实现。
+///
+/// 所以改成：先读 `signatureAlgorithm`，不认识的一律 `signature_checked=false`
+/// （结论降为「未知」而非「无效」），认识的再进对应验签器。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SigAlg {
+    /// RSA PKCS#1 v1.5
+    Rsa,
+    /// SM2（GM/T 0003-2012），国密
+    Sm2,
+    /// ECDSA（P-256 等）—— 当前无实现，只能报「不支持」
+    Ecdsa,
+    /// 完全不认识
+    Unknown,
+}
+
+/// id-sm2-with-sm3 / 1.2.156.10197.1.501
+const OID_SM2_WITH_SM3: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x75];
+/// ecdsa-with-SHA256 / 1.2.840.10045.4.3.2
+const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+/// ecdsa-with-SHA1 / 1.2.840.10045.4.1
+const OID_ECDSA_WITH_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01];
+
+/// 把 `signatureAlgorithm` 的 OID 归类
+fn classify_sig_alg(sig_alg_oid: &[u8], digest_oid: &[u8]) -> SigAlg {
+    if sig_alg_oid.is_empty() {
+        // 老结构可能没写 signatureAlgorithm，退回按摘要猜（保持兼容）
+        return if digest_oid == OID_SM3 {
+            SigAlg::Sm2
+        } else if digest_oid == OID_SHA1 || digest_oid == OID_SHA256 {
+            SigAlg::Rsa
+        } else {
+            SigAlg::Unknown
+        };
+    }
+    if sig_alg_oid == OID_SM2_WITH_SM3 {
+        SigAlg::Sm2
+    } else if sig_alg_oid == OID_ECDSA_WITH_SHA256 || sig_alg_oid == OID_ECDSA_WITH_SHA1 {
+        SigAlg::Ecdsa
+    } else if sig_alg_oid.starts_with(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]) {
+        // rsaEncryption / sha256WithRSAEncryption 等整个 1.2.840.113549.1.1.* 家族
+        SigAlg::Rsa
+    } else {
+        SigAlg::Unknown
+    }
+}
 
 #[derive(Default)]
 pub struct VerifyOutcome {
@@ -373,7 +442,11 @@ pub fn coverage(pdf_len: usize, sigs: &[PdfSigRecord]) -> PdfCoverage {
             s.byte_range[2] as u64,
             s.byte_range[3] as u64,
         );
-        // 越界的 ByteRange 不参与统计（`extract_content` 会判它无效）
+        // 越界的 ByteRange 不参与统计（`extract_content` 也会判它无效）
+        //
+        // 注意：这里**不**过滤 `o1 != 0`。`coverage()` 求的是区间并集，
+        // 没从 0 开始自然就形成空洞，会被 `has_gap` / `uncovered_bytes` 抓到。
+        // 在统计阶段直接丢弃，反而会少算"有人没签文件头"这件事。
         if o1.saturating_add(l1) > len || o2.saturating_add(l2) > len {
             continue;
         }
@@ -867,14 +940,39 @@ fn hash(oid: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// 按 `/ByteRange` 从 PDF 字节里拼出被签内容
+///
+/// # 为什么这里**不**要求 `o2 + l2 == 文件长度`
+///
+/// 直觉上「最后一个签名必须覆盖到文件尾」，但本函数是**单签名**视角，
+/// 它也会被用来验前面的签名 —— 此时 `o2 + l2 < len` 是**正常的多签结构**
+/// （后面还有别的增量）。在这里卡等于文件长度，会把所有非末签全判成无效。
+///
+/// 「尾部有没有未覆盖字节」是**文档级**问题，由 `coverage()` 用全部签名的
+/// 并集来回答，再由 `analyze()` 结合 DocMDP 定性。两件事分开做才正确。
+///
+/// 这里只做**结构合法性**检查（ISO 32000-1 §7.5.6 / 表 253 对 ByteRange 的约束）：
+///   · 四元组、非负
+///   · **第一段必须从 0 开始**（`o1 == 0`）—— 否则「开头那段」根本没人签，
+///     攻击者可以随意改写文件头，而摘要照样通过
+///   · 两段都要在文件内
+///   · `o2 >= o1 + l1`（第二段必须排在第一段之后，不能反向重叠）
 fn extract_content(pdf: &[u8], br: &[i64]) -> Option<Vec<u8>> {
     if br.len() < 4 || br.iter().any(|&v| v < 0) {
         return None;
     }
     let (o1, l1, o2, l2) = (br[0] as usize, br[1] as usize, br[2] as usize, br[3] as usize);
-    let (a1, b1) = (o1, o1 + l1);
-    let (a2, b2) = (o2, o2 + l2);
+    // 第一段必须从文件开头算起，跳过的头部就是"没人签"的字节
+    if o1 != 0 {
+        return None;
+    }
+    let (a1, b1) = (o1, o1.checked_add(l1)?);
+    let (a2, b2) = (o2, o2.checked_add(l2)?);
     if b1 > pdf.len() || b2 > pdf.len() {
+        return None;
+    }
+    // 两段必须顺序不重叠：b1 <= a2
+    if b1 > a2 {
         return None;
     }
     let mut out = Vec::with_capacity(l1 + l2);
@@ -1028,8 +1126,20 @@ pub(crate) fn verify_rsa(spki: &[u8], msg: &[u8], sig: &[u8], digest_oid: &[u8])
 
 /// 从证书 SubjectPublicKeyInfo 里取出 65 字节非压缩 EC 点（0x04||X||Y）
 ///
-/// SM2 曲线（sm2p256v1）与 NIST P-256 长度相同，直接按 SEC1 非压缩点交给
-/// `crypto::sm2_verify_with_pubkey`（其内部用 SM2 的 curve/ID 校验）。
+/// # ⚠️ 必须校验曲线 OID，不能只看长度
+///
+/// SM2 曲线（sm2p256v1）与 NIST P-256 的**点长度完全一样**（都是 65 字节
+/// 非压缩点）。原实现只检查 `id-ecPublicKey` 和长度 65，注释里写「其内部用
+/// SM2 的 curve/ID 校验」—— 但 `VerifyingKey::from_sec1_bytes` 只是把
+/// 这 65 字节当 SM2 曲线上的点做**坐标范围**检查。P-256 的合法点绝大多数
+/// 也落在 sm2p256v1 的素数域内，于是照样解析成功。
+///
+/// 后果：**拿 P-256 的公钥去验 SM2 签名**。数学上必然不成立，但不会报错，
+/// 只会静默返回 `false` → 界面显示「签名无效」。
+///
+/// 所以这里显式要求曲线 OID == `1.2.156.10197.1.301`（sm2p256v1）。
+/// 不符合就返回 None，让调用方把 `signature_checked` 置 false（「不支持」
+/// 而不是「无效」）。
 fn sm2_point_from_spki(spki_der: &[u8]) -> Option<Vec<u8>> {
     let (seq, _) = read_tlv(spki_der, 0)?;
     if seq.tag != 0x30 {
@@ -1039,9 +1149,14 @@ fn sm2_point_from_spki(spki_der: &[u8]) -> Option<Vec<u8>> {
     if ch.len() < 2 {
         return None;
     }
-    // AlgorithmIdentifier: SEQUENCE { OID id-ecPublicKey, 参数(SM2 曲线 OID) }
+    // AlgorithmIdentifier: SEQUENCE { OID id-ecPublicKey, 曲线参数 }
     let alg = children(ch[0].content);
-    if !alg.is_empty() && oid_of(&alg[0]) != OID_EC_PUBLIC_KEY {
+    if alg.is_empty() || oid_of(&alg[0]) != OID_EC_PUBLIC_KEY {
+        return None;
+    }
+    // 曲线必须是 sm2p256v1；缺失或为其它曲线（含 P-256）一律拒绝
+    let curve_ok = alg.get(1).map(|t| oid_of(t) == OID_SM2_CURVE).unwrap_or(false);
+    if !curve_ok {
         return None;
     }
     let bs = ch[1];
@@ -1134,6 +1249,13 @@ fn verify_standard(content: &[u8], contents: &[u8]) -> Option<VerifyOutcome> {
             idx += 1;
         }
     }
+    // signatureAlgorithm 就在签名值前面那个位置（signedAttrs 之后）
+    let mut sig_alg_oid: &[u8] = &[];
+    if let Some(sa) = sc.get(idx).copied() {
+        if let Some(o) = children(sa.content).first().copied() {
+            sig_alg_oid = oid_of(&o);
+        }
+    }
     let sig_value = sc.get(idx + 1).copied();
 
     // 摘要校验
@@ -1180,16 +1302,20 @@ fn verify_standard(content: &[u8], contents: &[u8]) -> Option<VerifyOutcome> {
             Some(sa) => to_der(&sa, Some(0x31)),
             None => md_target.clone(),
         };
-        // 按摘要算法选择验签方式：
-        //  - SHA-1 / SHA-256 → RSA PKCS#1 v1.5
-        //  - SM3            → SM2（GM/T 0003-2012），公钥取自证书 SPKI 的 EC 点
-        // 其余（如 ECDSA）暂不支持，signature_checked 保持 false（不能据此判无效）
-        let rsa_supported = digest_oid == OID_SHA1 || digest_oid == OID_SHA256;
-        if rsa_supported {
-            out.signature_checked = true;
-            out.signature_ok = verify_rsa(&leaf.spki_der, &msg, sig.content, digest_oid);
-        } else if digest_oid == OID_SM3 {
-            match sm2_point_from_spki(&leaf.spki_der) {
+        // 按**签名算法**分派，不按摘要算法（见 `SigAlg` 的注释：按摘要分派会把
+        // 「ECDSA 不支持」误报成「签名无效」，是方向性错误）。
+        //
+        // 三档处置的区别：
+        //   Rsa / Sm2      → 有实现，真验，signature_checked = true
+        //   Ecdsa / Unknown→ 无实现，signature_checked = false
+        //                    UI 据此显示「未知」而不是「无效」
+        let alg = classify_sig_alg(sig_alg_oid, digest_oid);
+        match alg {
+            SigAlg::Rsa => {
+                out.signature_checked = true;
+                out.signature_ok = verify_rsa(&leaf.spki_der, &msg, sig.content, digest_oid);
+            }
+            SigAlg::Sm2 => match sm2_point_from_spki(&leaf.spki_der) {
                 Some(pubkey) => {
                     out.signature_checked = true;
                     match crate::crypto::sm2_verify_with_pubkey(&msg, sig.content, &pubkey) {
@@ -1202,13 +1328,25 @@ fn verify_standard(content: &[u8], contents: &[u8]) -> Option<VerifyOutcome> {
                     }
                 }
                 None => {
+                    // 走到了 SM2 分支但公钥不是 sm2p256v1 —— 说明签名算法与证书
+                    // 曲线不匹配（比如签名写 id-sm2-with-sm3 但证书是 P-256）。
+                    // 这是**结构不一致**，不是签名值错误，置 false 但保留 error。
                     out.signature_checked = false;
-                    out.error = Some("证书公钥不含 SM2 曲线点，无法验签".to_string());
+                    out.error =
+                        Some("签名算法为 SM2，但证书公钥不是 sm2p256v1 曲线点，无法验签".to_string());
                 }
+            },
+            SigAlg::Ecdsa => {
+                out.signature_checked = false;
+                out.error = Some(
+                    "该签名使用 ECDSA（如 P-256），本引擎当前只支持 RSA 与 SM2，暂未实现 ECDSA 验签"
+                        .to_string(),
+                );
             }
-        } else {
-            out.signature_checked = false;
-            out.error = Some("暂不支持该签名算法（非 RSA / SM2）".to_string());
+            SigAlg::Unknown => {
+                out.signature_checked = false;
+                out.error = Some("暂不支持该签名算法（非 RSA / SM2 / ECDSA）".to_string());
+            }
         }
 
         let (st, path) = crate::trust::evaluate(&leaf, &bag);
