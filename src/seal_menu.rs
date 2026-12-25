@@ -433,6 +433,45 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
     let doc_appended_denied = avail && doc_verdict == "appended_denied";
     let doc_appended_plain = avail && doc_verdict == "appended";
     let doc_appended_allowed = avail && doc_verdict == "appended_allowed";
+    // ── 基线判定：流程完成后被追加了签章 ──
+    //
+    // 这一档和上面三档的性质不同，必须分开：
+    //   · appended* 系列说「文件尾部有不被签名保护的字节」→ 是**篡改**
+    //   · post_baseline_sign 说「多了一枚真实合规的章」→ 是**越权**，
+    //     不是篡改。证书真、验签过、覆盖到尾，全部合法，只是不该出现。
+    //
+    // 这也是唯一能发现「第三方在别的签署平台正规加章」的判据 ——
+    // 那种操作会让一个 `%%EOF` 与一条签名同步 +1，`unsigned_revisions`
+    // 恒为 0，上面所有结构性判据全部失效。
+    let doc_post_baseline = avail && doc_verdict == "post_baseline_sign";
+    // 基线里记的条数与实际条数，用于把「多了几枚」直接说清楚
+    let baseline_present = vr
+        .get("baseline_present")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let baseline_sig_count = vr
+        .get("baseline_sig_count")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    // 多出来的那些签署人（CN 列表），给人看「谁加的章」
+    let baseline_added_names: Vec<String> = vr
+        .get("baseline_check")
+        .and_then(|c| c.get("added"))
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|e| {
+                    let cn = e.get("cn").and_then(|x| x.as_str()).unwrap_or("");
+                    let f = e.get("field").and_then(|x| x.as_str()).unwrap_or("");
+                    if cn.is_empty() {
+                        if f.is_empty() { "未命名签章".to_string() } else { f.to_string() }
+                    } else {
+                        cn.to_string()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     // 兜底：引擎没给 `doc_verdict`（旧产物 / 字段缺失）时，退回原来的
     // 「末签 + 未覆盖到文件尾」判据。有了 verdict 之后这条恒为假，
     // 保证判定顺序只有一条主干，不会两处各说一套。
@@ -548,6 +587,39 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
                 "签名无效",
                 vec![
                     "签名应用后，该文档已被修改。".to_string(),
+                    trust_line.to_string(),
+                ],
+                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+            )
+        } else if doc_post_baseline {
+            // ── 签署流程完成后，又被追加了真实合规的签章 ──
+            //
+            // 这一档最容易被误解成「签名无效」，措辞必须极其明确地分开说：
+            //   · 原有签章：**有效**（摘要、签名值、证书全过）
+            //   · 追加签章：**也是真的**（别的平台的合法章）
+            //   · 问题：**没人授权它出现**
+            //
+            // 如果这里写成「文档已被篡改」，用户会去找"哪一段被改了"，
+            // 而实际上一个字节都没改 —— 那会让结论显得不可信。
+            let who = if baseline_added_names.is_empty() {
+                "未识别签署人".to_string()
+            } else {
+                baseline_added_names.join("、")
+            };
+            (
+                "签署完成后被追加了印章",
+                vec![
+                    format!(
+                        "签署流程完成时记录为 {} 枚签章，当前文件有 {} 枚，多出 {} 枚：{}。",
+                        baseline_sig_count,
+                        total_sigs,
+                        total_sigs.saturating_sub(baseline_sig_count),
+                        who
+                    ),
+                    "追加的签章本身是真实有效的（证书可信、签名值通过），但它在签署流程结束之后才盖上，签署各方并不知情。"
+                        .to_string(),
+                    "原有签章未被改动 —— 本次结论不是「文件被篡改」，而是「多出了未经授权的签章」。"
+                        .to_string(),
                     trust_line.to_string(),
                 ],
                 "#fff2f0", "#ffccc7", "#ff4d4f", "×",
@@ -710,6 +782,22 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
                 "签名应用后，该文档没有修改。".to_string(),
                 trust_line.to_string(),
             ];
+            // 绿勾旁边必须交代「这份文件有没有基线」。
+            //
+            // 没有基线时，绿勾只证明「结构自洽」，**不能**说明流程结束后
+            // 没被追加签章 —— 一次合法的新签名同样会落到这一档。不写这句，
+            // 用户会把绿勾理解成「此后没人动过」，那正是要防的误解。
+            if baseline_present {
+                lines.push(format!(
+                    "已核对签署流程基线：签署完成时为 {} 枚签章，当前一致。",
+                    baseline_sig_count
+                ));
+            } else {
+                lines.push(
+                    "该文件未记录签署流程基线：结构自洽，但无法排除「流程结束后被追加签章」。"
+                        .to_string(),
+                );
+            }
             if !cert_valid {
                 let na = vr
                     .get("cert_not_after")

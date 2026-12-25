@@ -58,6 +58,7 @@ mod font_embed;
 mod search_ui;
 mod seal_menu;
 mod pdf_verify;
+mod pdf_baseline;
 mod ofd_verify;
 mod trust;
 
@@ -2279,6 +2280,221 @@ pub fn set_doc_mdp_perm(perm: i32) {
 #[wasm_bindgen]
 pub fn get_doc_mdp_perm() -> i32 {
     crate::seal::current_doc_mdp_perm()
+}
+
+/// 把「签署流程已完成」这个事实写成 PDF 基线（`/Info /DianjuBaseline`）
+///
+/// # 什么时候调
+///
+/// **签署流程全部结束、文件即将发给相关方保存时**调一次。典型用法：
+///
+/// ```js
+/// // 签署方1、签署方2 都盖完章
+/// await p.SaveTo(name, 'pdf', 0);
+/// // 打上流程完成标记（这一步会向文件追加一个增量版本）
+/// const r = await p.SetPdfBaseline();
+/// // 之后再看这份文件，就能发现「流程结束后是否被追加了签章」
+/// ```
+///
+/// # 返回值
+///
+/// ```json
+/// { "ok": true,  "baseline": {...}, "sig_count": 2, "revisions": 4 }
+/// { "ok": false, "error": "..." }
+/// ```
+///
+/// # 为什么必须写进文件而不是只在内存里
+///
+/// 验签发生在**文件离开你之后**（对方保存副本、审计时重开）。只有写进
+/// 文件，那份标记才能跟着文件走。代价是这个键可被改写 —— 详见
+/// `pdf_baseline` 模块头部的安全边界说明。
+#[wasm_bindgen]
+pub fn set_pdf_baseline() -> String {
+    with_engine(|engine| {
+        if !matches!(engine.doc.state.doc_type, types::DocType::Pdf) {
+            return serde_json::json!({
+                "ok": false,
+                "error": "仅 PDF 支持签署流程基线（OFD 走封口签名 / SaveAnchor）",
+            })
+            .to_string();
+        }
+        let data = &engine.doc.state.raw_data;
+        if data.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "文档字节为空，无法写入基线",
+            })
+            .to_string();
+        }
+        let sigs = crate::pdf_verify::collect_pdf_signatures(data);
+        if sigs.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "当前文档没有任何签名，不能把「未签署」定为完成态",
+            })
+            .to_string();
+        }
+        let baseline = crate::pdf_baseline::PdfBaseline::compute(data);
+        match crate::pdf_baseline::write_into_pdf(data, &baseline) {
+            Ok(new_bytes) => {
+                // 写回引擎，后续 SaveTo 才能导出带基线的字节。
+                // 注意：写入基线是**一次增量更新**，字节变长、修订数 +1，
+                // 但既有签名的 ByteRange 一个都没动，签名仍然有效。
+                engine.doc.state.raw_data = new_bytes;
+                let json = serde_json::json!({
+                    "ok": true,
+                    "baseline": serde_json::from_str::<serde_json::Value>(&baseline.to_json()).ok(),
+                    "sig_count": baseline.sig_count,
+                    "revisions": baseline.revisions + 1,
+                })
+                .to_string();
+                web_sys::console::log_1(&format!(
+                    "[baseline] 已写入签署流程基线: {} 枚签章", baseline.sig_count
+                ).into());
+                json
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        }
+    })
+}
+
+/// 读取当前文档里的签署流程基线
+#[wasm_bindgen]
+pub fn get_pdf_baseline() -> String {
+    with_engine(|engine| {
+        match crate::pdf_baseline::read_from_pdf(&engine.doc.state.raw_data) {
+            Some(b) => serde_json::json!({
+                "present": true,
+                "baseline": serde_json::from_str::<serde_json::Value>(&b.to_json()).ok(),
+            })
+            .to_string(),
+            None => serde_json::json!({ "present": false }).to_string(),
+        }
+    })
+}
+
+/// 用外部基线核对**当前已加载**的 PDF
+///
+/// `baseline_json` 可以来自 `SetPdfBaseline()` 的返回，也可以来自你数据库里
+/// 存的那一份（推荐 —— 存数据库才真正抗篡改，见 `pdf_baseline` 模块头部）。
+///
+/// 返回 `{ ok, expected, actual, added:[{field,cn,cert_sha256}], missing, notes }`。
+#[wasm_bindgen]
+pub fn verify_against_pdf_baseline(baseline_json: &str) -> String {
+    let Some(expected) = crate::pdf_baseline::PdfBaseline::from_json(baseline_json) else {
+        return serde_json::json!({
+            "ok": false,
+            "error": "基线 JSON 解析失败",
+        })
+        .to_string();
+    };
+    with_engine(|engine| {
+        if !matches!(engine.doc.state.doc_type, types::DocType::Pdf) {
+            return serde_json::json!({
+                "ok": false,
+                "error": "当前文档不是 PDF，基线校验不适用",
+            })
+            .to_string();
+        }
+        let data = &engine.doc.state.raw_data;
+        if data.is_empty() {
+            return serde_json::json!({ "ok": false, "error": "文档字节为空" }).to_string();
+        }
+        crate::pdf_baseline::check(&expected, data).to_json()
+    })
+}
+
+/// 清除当前文档里的签署流程基线（用于「重新开启流程」）
+#[wasm_bindgen]
+pub fn clear_pdf_baseline() -> String {
+    with_engine(|engine| {
+        let data = &engine.doc.state.raw_data;
+        if data.is_empty() {
+            return serde_json::json!({ "ok": false, "error": "文档字节为空" }).to_string();
+        }
+        match crate::pdf_baseline::clear_in_pdf(data) {
+            Ok(new_bytes) => {
+                engine.doc.state.raw_data = new_bytes;
+                serde_json::json!({ "ok": true }).to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        }
+    })
+}
+
+// ───────────────────── 字节级 API（不依赖引擎实例）─────────────────────
+//
+// 下面四个函数直接吃 PDF 字节，不需要先 `LoadFile` 进引擎。用途：
+//   · 服务端 / 命令行批量审计（把已归档的一批 PDF 逐个过一遍）
+//   · 单元测试（纯函数，可离线跑）
+//   · 前端在文件还没打开时先做一次「有没有异常」的预检
+//
+// 与引擎版（`set_pdf_baseline` 等）的关系：引擎版多一层「读当前文档 /
+// 把结果写回状态」，判定逻辑完全共用 `pdf_baseline` 模块，不存在两套实现。
+
+/// 从 PDF 字节算出基线 JSON（不修改文件）
+#[wasm_bindgen]
+pub fn pdf_baseline_compute(pdf: Vec<u8>) -> String {
+    if pdf.is_empty() {
+        return serde_json::json!({ "error": "字节为空" }).to_string();
+    }
+    crate::pdf_baseline::PdfBaseline::compute(&pdf).to_json()
+}
+
+/// 把基线写进 PDF 字节，返回新字节（失败返回空数组）
+///
+/// 这是**一次增量更新**：既有签名的 ByteRange 不受影响。
+#[wasm_bindgen]
+pub fn pdf_baseline_write(pdf: Vec<u8>, baseline_json: &str) -> Vec<u8> {
+    let Some(b) = crate::pdf_baseline::PdfBaseline::from_json(baseline_json) else {
+        return Vec::new();
+    };
+    crate::pdf_baseline::write_into_pdf(&pdf, &b).unwrap_or_default()
+}
+
+/// 用基线核对任意 PDF 字节
+#[wasm_bindgen]
+pub fn pdf_baseline_check(pdf: Vec<u8>, baseline_json: &str) -> String {
+    let Some(b) = crate::pdf_baseline::PdfBaseline::from_json(baseline_json) else {
+        return serde_json::json!({ "ok": false, "error": "基线 JSON 解析失败" }).to_string();
+    };
+    crate::pdf_baseline::check(&b, &pdf).to_json()
+}
+
+/// 对任意 PDF 字节做文档级完整性判定（含基线比对）
+///
+/// 返回 `PdfDocStatus` 的 JSON 形态：`verdict` / `notes` / `revisions` /
+/// `unsigned_revisions` / `baseline_present` / `baseline_check` …
+///
+/// 给服务端做「上传即审」用：用户传一份已签合同上来，先跑一次这个，
+/// `verdict != clean` 的直接进人工复核队列。
+#[wasm_bindgen]
+pub fn pdf_analyze(pdf: Vec<u8>) -> String {
+    if pdf.is_empty() {
+        return serde_json::json!({ "verdict": "undetermined", "notes": ["字节为空"] })
+            .to_string();
+    }
+    let st = crate::pdf_verify::analyze(&pdf);
+    serde_json::json!({
+        "verdict": st.verdict,
+        "notes": st.notes,
+        "revisions": st.revisions,
+        "unsigned_revisions": st.unsigned_revisions,
+        "total_signatures": st.coverage.total_signatures,
+        "covers_to_eof": st.coverage.covers_to_eof,
+        "tail_uncovered_bytes": st.coverage.tail_uncovered_bytes,
+        "has_gap": st.coverage.has_gap,
+        "baseline_present": st.baseline_present,
+        "baseline_sig_count": st.baseline_sig_count,
+        "baseline_check": st
+            .baseline_check
+            .as_ref()
+            .map(|c| serde_json::from_str::<serde_json::Value>(&c.to_json()).ok())
+            .flatten(),
+        "mdp_present": st.mdp.present,
+        "mdp_perm": st.mdp.perm,
+    })
+    .to_string()
 }
 
 /// 设置签署配置 (由前端 applyConfig 调用)

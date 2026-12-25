@@ -558,6 +558,7 @@ pub fn count_revisions(pdf_bytes: &[u8]) -> usize {
 /// | `appended_denied` | 有追加，且认证签名声明 `P=1`（禁止任何改动） | **判为篡改**，比 `appended` 更重 |
 /// | `appended_allowed` | 有追加，但认证签名允许 `P≥2`（填表/加签/批注） | 提示「存在授权的后续变更」，不判失效 |
 /// | `revision_mismatch` | 修订数 > 签名数 + 1，存在没被签名的修订 | **判为已被修改** |
+/// | `post_baseline_sign` | 流程完成（已写基线）之后又出现了新签名 | **判为已被追加签章** |
 /// | `undetermined` | 文件无签名 / 解析失败 | 无法判断 |
 #[derive(Clone, Debug, Default)]
 pub struct PdfDocStatus {
@@ -566,25 +567,55 @@ pub struct PdfDocStatus {
     /// 修订版本数（`%%EOF` 出现次数）
     pub revisions: usize,
     /// 未签名的修订版本数（`revisions − signatures − 1`，不小于 0）
+    ///
+    /// 已扣除「写入基线」那一次增量（见 `analyze()` 里的 `baseline_incr`）。
     pub unsigned_revisions: usize,
     /// 见上表
     pub verdict: String,
     /// 给用户看的说明（每条一句）
     pub notes: Vec<String>,
+    /// 文档里是否带签署流程基线（`/Info /DianjuBaseline`）
+    pub baseline_present: bool,
+    /// 基线记录的签名条数（无基线时为 0）
+    pub baseline_sig_count: usize,
+    /// 基线比对结果（无基线时为 `None`）
+    pub baseline_check: Option<crate::pdf_baseline::BaselineCheck>,
 }
 
 /// 综合判定一份 PDF 的签署完整性
 ///
 /// 这是「PDF 侧封口」的验签端对应物：`pdf_verify::verify` 只回答单枚签名的
 /// 密码学有效性，本函数回答**文档层面**「签完之后还有没有人动过」。
+///
+/// # 为什么还需要基线（`/Info /DianjuBaseline`）
+///
+/// 下面所有判据都建立在「结构不自洽」上：尾部有未覆盖字节、修订数与签名数
+/// 对不上、P=1 却有追加。它们有一个共同的盲区 —— **一次合法的新签名会同时
+/// 增加一个 `%%EOF` 和一个签名**，两个数同步 +1，全部自洽：
+///
+/// ```text
+/// 两方签完：2 签 / 3 修订 / 覆盖到尾  → clean
+/// 第三方在别的平台正常加章：3 签 / 4 修订 / 覆盖到尾 → 仍然 clean ✗
+/// ```
+///
+/// 这种「事后私自加章」在密码学上毫无问题（证书真、签名有效、CA 可信），
+/// 唯一的异常是**它不该出现**。而这个「该不该」只存在于业务约定里，文件
+/// 本身不知道。所以必须把流程落幕时的事实固化成基线，再拿当前文件去比。
 pub fn analyze(pdf_bytes: &[u8]) -> PdfDocStatus {
     let mut st = PdfDocStatus::default();
     let sigs = collect_pdf_signatures(pdf_bytes);
     let cov = coverage(pdf_bytes.len(), &sigs);
     let revs = count_revisions(pdf_bytes);
+
+    // 读基线。**必须在算 unsigned 之前** —— 写入基线本身会追加一个修订
+    // 版本（`/Info` 新版本 + `%%EOF`），如果不把这 1 个修订扣掉，
+    // 每个写了基线的正常文件都会被误判 `revision_mismatch`。
+    let baseline = crate::pdf_baseline::read_from_pdf(pdf_bytes);
+    let baseline_incr = if baseline.is_some() { 1 } else { 0 };
     let unsigned = revs
         .saturating_sub(cov.total_signatures)
-        .saturating_sub(1);
+        .saturating_sub(1)
+        .saturating_sub(baseline_incr);
 
     let mdp = analyze_mdp(pdf_bytes);
 
@@ -593,6 +624,13 @@ pub fn analyze(pdf_bytes: &[u8]) -> PdfDocStatus {
     st.revisions = revs;
     st.unsigned_revisions = unsigned;
 
+    if let Some(b) = &baseline {
+        let chk = crate::pdf_baseline::check(b, pdf_bytes);
+        st.baseline_present = true;
+        st.baseline_sig_count = b.sig_count;
+        st.baseline_check = Some(chk);
+    }
+
     if cov.total_signatures == 0 {
         st.verdict = "undetermined".to_string();
         st.notes
@@ -600,17 +638,90 @@ pub fn analyze(pdf_bytes: &[u8]) -> PdfDocStatus {
         return st;
     }
 
-    // ── P=1 + 有追加 → 直接判篡改（最强信号，优先于其它） ──
-    if !cov.covers_to_eof && mdp.present && mdp.perm == Some(1) {
-        st.verdict = "appended_denied".to_string();
-        st.notes.push(format!(
-            "认证签名声明了「不允许任何修改」(DocMDP /P 1)，但最后一枚签名之后仍有 {} 字节未覆盖 —— 追加内容违反了签署人声明。",
-            cov.tail_uncovered_bytes
-        ));
-        return st;
+    // ── 基线比对：签字数多出来了 → 事后追加签章（最强、最直接） ──
+    //
+    // 这一档必须排在最前，因为它的**语义比其它所有档都精确**：
+    // 别档只能证明「结构异常」，这一档能直接指出「流程结束后多了几枚章、
+    // 谁签的」。而且合法追加的签名会让下面所有结构性判据全部自洽，
+    // 只有基线能拦住。
+    if let Some(chk) = &st.baseline_check {
+        if !chk.added.is_empty() {
+            st.verdict = "post_baseline_sign".to_string();
+            for n in &chk.notes {
+                st.notes.push(n.clone());
+            }
+            st.notes.push(format!(
+                "签署流程完成时记录为 {} 枚签章，当前文件有 {} 枚 —— 多出的部分是在流程结束后追加的。",
+                chk.expected, chk.actual
+            ));
+            // 补一句「原来的章还在不在」，避免用户以为原有签名也一并失效
+            if chk.missing.is_empty() && chk.anchor_intact {
+                st.notes.push(
+                    "原有的签章本身未被改动（摘要与签名值仍然有效），问题在于多出了不该有的签章。"
+                        .to_string(),
+                );
+            }
+            return st;
+        }
+        if !chk.missing.is_empty() || !chk.anchor_intact {
+            // 基线里的章被动过 —— 比"多一枚章"更严重，但性质是"原有内容被改"
+            st.verdict = "revision_mismatch".to_string();
+            for n in &chk.notes {
+                st.notes.push(n.clone());
+            }
+            return st;
+        }
     }
 
-    if !cov.covers_to_eof {
+    // ── 基线自身写入造成的那段尾部未覆盖 —— 必须豁免 ──
+    //
+    // 写入基线（`/Info` 新版本）本身是**一次增量更新**，它必然在最后一枚
+    // 签名之后留下几十~几百字节未被签名覆盖。如果不豁免，每份打完基线的
+    // 正常文件都会立刻被判成 `appended_allowed`（实测 +403 字节）。
+    //
+    // # 为什么这个豁免是安全的
+    //
+    // 豁免条件是三者同时成立：
+    //   1. 基线存在，且比对完全通过（没有新增签名、没有丢失、锚点还在）
+    //   2. `unsigned == 0` —— 即除了基线那一次增量之外，没有别的
+    //      「没被任何签名固定的修订版本」
+    //
+    // 攻击者想利用这个豁免，只有两条路，都被堵死：
+    //   · 追加内容**并**加一枚签名 → `added` 非空 → 上面已判 post_baseline_sign
+    //   · 追加内容**不**加签名   → 多一个没签名的修订 → `unsigned > 0`
+    //                              → 走下面的 revision_mismatch
+    //
+    // 所以「基线通过 + unsigned == 0」时，尾部那点字节只可能是基线自己。
+    let tail_is_baseline = st.baseline_present
+        && st.baseline_check.as_ref().map(|c| c.ok).unwrap_or(false)
+        && unsigned == 0
+        && !cov.covers_to_eof;
+
+    // ── P=1：任何新增签名都违规，与是否覆盖到文件尾无关 ──
+    //
+    // 早期判据是 `!covers_to_eof && P==1`，那会漏掉「合法追加」：
+    // 第三方正常加章后 `covers_to_eof == true`，条件不成立。
+    // P=1 的语义是「此后不许有任何改动」，所以判据应该是
+    // 「签名数 > 1 或者修订数 > 签名数 + 1」—— 即"在认证签名之后确实
+    // 发生了新的增量"。
+    if mdp.present && mdp.perm == Some(1) && !tail_is_baseline {
+        if !cov.covers_to_eof || revs > cov.total_signatures + 1 + baseline_incr {
+            st.verdict = "appended_denied".to_string();
+            st.notes.push(format!(
+                "认证签名声明了「不允许任何修改」(DocMDP /P 1)，但文件中存在签署之后的增量（{} 个修订 / {} 条签名{}）。",
+                revs,
+                cov.total_signatures,
+                if cov.covers_to_eof {
+                    "，虽然覆盖到了文件尾".to_string()
+                } else {
+                    format!("，尾部有 {} 字节未被覆盖", cov.tail_uncovered_bytes)
+                }
+            ));
+            return st;
+        }
+    }
+
+    if !cov.covers_to_eof && !tail_is_baseline {
         // 有追加但无法确定是否被授权
         st.verdict = if mdp.present && mdp.perm.map(|p| p >= 2).unwrap_or(false) {
             "appended_allowed".to_string()
@@ -637,6 +748,13 @@ pub fn analyze(pdf_bytes: &[u8]) -> PdfDocStatus {
         return st;
     }
 
+    if tail_is_baseline {
+        st.notes.push(format!(
+            "尾部 {} 字节未被签名覆盖，这是写入签署流程基线时产生的增量（基线已比对一致，不含其他内容）。",
+            cov.tail_uncovered_bytes
+        ));
+    }
+
     // 覆盖到文件尾 —— 再核对修订数
     if unsigned > 0 {
         st.verdict = "revision_mismatch".to_string();
@@ -652,6 +770,21 @@ pub fn analyze(pdf_bytes: &[u8]) -> PdfDocStatus {
         "最后一枚签名覆盖到文件尾，{} 个修订版本与 {} 条签名自洽。",
         revs, cov.total_signatures
     ));
+    // 到这一档说明结构完全自洽。此时必须把「有没有基线」讲清楚，
+    // 否则用户会以为「clean」等于「不可能被追加」—— 事实上没有基线时，
+    // 一次合法追加同样会算出 clean（这正是基线要解决的盲区）。
+    if st.baseline_present {
+        st.notes.push(format!(
+            "已核对签署流程基线：{} 枚签章，与当前文件一致，流程结束后没有新增签章。",
+            st.baseline_sig_count
+        ));
+    } else {
+        st.notes.push(
+            "文档未记录签署流程基线，无法判断「流程结束后是否被追加了签章」；\
+             结构上自洽，但一次合法的新签名同样会得到这个结论。"
+                .to_string(),
+        );
+    }
     if cov.has_gap {
         st.notes.push(format!(
             "注意：签名覆盖区间内部存在 {} 字节空洞（通常是被跳过的 /Contents），请结合签名值确认。",
@@ -1051,6 +1184,97 @@ fn now_stamp() -> i64 {
         d.get_utc_minutes() as i64,
         d.get_utc_seconds() as i64,
     )
+}
+
+/// 当前 UTC 时间的人可读形式（`YYYY/MM/DD HH:MM:SS`）
+///
+/// 基线记录时间用它。与 `fmt_stamp` 同一套打包格式，避免两处各写一份
+/// 时间格式化后又对不上（历史上 OFD 侧就因为硬编码时间出过问题）。
+pub(crate) fn now_utc_string() -> String {
+    fmt_stamp(now_stamp())
+}
+
+/// 从一条签名 `/Contents` 原文里提取全部 DER 证书
+///
+/// 给基线算「签署人证书指纹」用。
+///
+/// # ⚠️ 必须按 ASN.1 树递归找，不能扫 `0x30 0x82` 前缀
+///
+/// 早先的实现是「扫到 `0x30 0x82` 就按长度跳过整块」——**根证书永远扫不到**。
+/// 因为最外层就是 `30 82 <len>`（ContentInfo），它一次就跳过了整个
+/// SignedData，里面的 `certificates [0]` 全被吃掉。实测后果：
+/// `signer_cns` / `signer_fps` 全是空串，基线失去「谁签的」这个信息。
+///
+/// 正确做法是递归下降：
+/// `ContentInfo → [0] → SignedData → [0] certificates → 每个 30 (Certificate)`
+/// 凡是 `0x30` 开头、能 `parse_cert` 成功、且是完整的 X.509 的，收下。
+///
+/// 同时保留「兜底裸扫」：国密自定义容器（DJ.GMPkiLite）不是标准 CMS，
+/// 证书是裸拼在字节流里的，递归走不通，此时用扁平扫描补齐。两条路并集、
+/// 去重，才能同时覆盖标准 PKCS#7 与私有容器。
+pub(crate) fn certs_of_contents(contents: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+
+    // ── 路线 A：按 TLV 树递归（标准 PKCS#7 / CMS）──
+    //
+    // 逐层枚举「完整覆盖本段的 TLV」：能 parse 成证书就收下且不再下钻；
+    // 不能就进它的 content 继续找。这样 `ContentInfo → [0] → SignedData
+    // → [0] certificates → Certificate` 每一层都能穿过。
+    fn collect_tlv(buf: &[u8], out: &mut Vec<Vec<u8>>, depth: usize) {
+        if depth > 14 || buf.len() < 4 {
+            return;
+        }
+        let mut off = 0usize;
+        while off + 2 <= buf.len() {
+            match read_tlv(buf, off) {
+                Some((t, next)) => {
+                    let hdr = next - t.content.len() - off;
+                    let der = &buf[off..next];
+                    // 完整覆盖本 TLV、且能解析成证书 → 收下（不再下钻）
+                    if t.tag == 0x30
+                        && hdr <= 6
+                        && crate::trust::parse_cert(der).is_some()
+                    {
+                        if !out.iter().any(|e| e.as_slice() == der) {
+                            out.push(der.to_vec());
+                        }
+                    } else {
+                        // 不是证书 → 往 content 里继续找
+                        collect_tlv(t.content, out, depth + 1);
+                    }
+                    off = next;
+                }
+                None => break,
+            }
+        }
+    }
+
+    collect_tlv(contents, &mut out, 0);
+
+    // ── 路线 B：兜底扁平扫（私有容器里证书是裸拼的）──
+    //
+    // 只在路线 A 一无所获时启用：标准 CMS 走 A 已经拿全了，再扫一遍只会
+    // 重复。但国密私有容器必须走这条，否则永远拿不到签署人。
+    if out.is_empty() {
+        let mut i = 0usize;
+        while i + 4 <= contents.len() {
+            if contents[i] == 0x30 && contents[i + 1] == 0x82 {
+                let ln = ((contents[i + 2] as usize) << 8) | contents[i + 3] as usize;
+                if ln > 200 && ln < 8000 && i + 4 + ln <= contents.len() {
+                    let der = &contents[i..i + 4 + ln];
+                    if crate::trust::parse_cert(der).is_some()
+                        && !out.iter().any(|e| e.as_slice() == der)
+                    {
+                        out.push(der.to_vec());
+                    }
+                    i += 4 + ln;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 /// 在证书集合中按序列号找到签名证书，返回 (SPKI DER, notBefore, notAfter)

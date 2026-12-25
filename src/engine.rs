@@ -1239,6 +1239,16 @@ impl DocumentEngine {
             "mdp_perms_linked": doc_status.mdp.perms_linked,
             "mdp_field_name": doc_status.mdp.field_name,
             "mdp_issues": doc_status.mdp.issues,
+            // ── 签署流程基线（`/Info /DianjuBaseline`）──
+            // `baseline_present=false` 说明这份文件从没记录过「流程已完成」，
+            // 此时 `clean` 只代表「结构自洽」，**不代表**流程后没被追加签章。
+            "baseline_present": doc_status.baseline_present,
+            "baseline_sig_count": doc_status.baseline_sig_count,
+            "baseline_check": doc_status
+                .baseline_check
+                .as_ref()
+                .map(|c| serde_json::from_str::<serde_json::Value>(&c.to_json()).ok())
+                .flatten(),
             "signature_source": "pdf",
             "error": out.error,
         })

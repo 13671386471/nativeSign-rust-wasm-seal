@@ -55,6 +55,24 @@ Acrobat 不认），第二签起不写（ISO 要求唯一）。P 默认 **2**（
 - 验证：`verify-pdf-docmdp.mjs` **26/26**；`coverseof` 21/21、`seal-embed` 16/16、
   `rsa-openssl` 6/6、`ofd-closure-sign` 37/37
 
+## ✅ PDF 签署流程基线（`/Info /DianjuBaseline`，2026-12-25 已实现）
+解决「两方签完 → 第三方在**别的平台正规盖一枚合规章**」：**所有结构性判据都拦不住**
+（合法追加让签名数与 `%%EOF` 同步 +1，`unsigned` 恒 0，`covers_to_eof` 仍 true）。
+`src/pdf_baseline.rs`：`PdfBaseline{sig_count, field_names, signer_fps, signer_cns,
+last_sig_sm3, created, revisions}`；签署人身份 = `trust::parse_cert().sha256`。
+新 verdict **`post_baseline_sign`**，排在所有判据最前。UI 文案**必须区分「不是篡改是越权」**
+（原有章一字节没动，说成「篡改」用户会去找「哪段被改了」）。
+- ⚠️ **写基线自身会在尾部留未覆盖字节**（+403B）→ 不豁免则每份文件立刻假报
+  `appended_allowed`。豁免须同时满足 `baseline 存在 && check().ok && unsigned==0`
+- ⚠️ **`unsigned` 必须扣 `baseline_incr`**，且 **P=1 判据改为「有增量即违规」**
+  （原 `!covers_to_eof && P==1` 漏掉合法追加）。**这三处必须一起改**
+- ⚠️ **基线存 `/Info` = 攻击者也能改**。能防「加章不动基线」，**不能防**「加章后删基线键」
+  → 真要抗篡改存服务端/TSA（记忆里「锚点存同目录等于没存」的 PDF 翻版）。
+  `compute()` 与存储层已分离
+- 接口：引擎版 `Set/Get/VerifyAgainst/ClearPdfBaseline`；字节级（服务端批量审计，不依赖引擎）
+  `pdf_baseline_compute/write/check` + `pdf_analyze`
+- 验证：`verify-pdf-baseline.mjs` **30/30**（离线跑 nodejs 目标）
+
 ## OFD 保存
 `Doc_0/Signs/Sign_N/{Signature.xml, Seal.esl, SignedValue.dat}`。
 - **两种布局都要支持**（扁平 `Pages/Page_1.xml` vs 目录 `Page_1/Content.xml`）→ **只能读
