@@ -38,10 +38,22 @@ SM2 用 RustCrypto `sm2 = "0.13"`，已弃 libsm（`g_table()` 8192 次点乘 wa
 1 枚 → 立刻单独嵌入 = n 枚章 n 个增量版本，`%%EOF` 严格 +1。**不要用自造脚本产物推断产品
 行为**，验证走真实入口（真 click 到 `#screen`）。
 
-## ⚠️ PDF 验签缺口（未修，优先级最高）
-`pdf_verify.rs` 只做 4 项（ByteRange 摘要 / messageDigest / RSA 验签 / 证书有效期），
-**无文档级判断** → 别人追加盖章，我方**静默报「有效」**。`extract_content()` 不查
-`br[2]+br[3] == pdf.len()`；全库搜 `DocMDP`/`/Perms` **0 命中**。
+## ✅ PDF DocMDP 封口 + 尾部追加检测（2026-12-25 已实现）
+第一签写认证签名（`/Reference /DocMDP` + **必须同时登记 `Catalog /Perms`**，只写前者
+Acrobat 不认），第二签起不写（ISO 要求唯一）。P 默认 **2**（多方连续落章；`1` 会让
+第二个人的章一落就把第一签判失效）→ 归档件用 `SetDocMdpPerm(1)` 显式覆盖。
+`coverage()` 用**区间并集**而非 max_end（能发现中间挖洞）；`count_revisions()` 数
+`%%EOF`；`analyze()` 给六档 `doc_verdict`。
+- ⚠️ **文档级事实不能挂在「当前点开哪一枚」上**：原 `eof_uncovered` 要求
+  `is_last_signature` → 点开前面的章时追加完全看不见（绿勾 + 红字同时出现）。主结论
+  改用 `doc_verdict` 四档：`appended_denied`/`revision_mismatch`/`appended` → 红
+  「文档已被修改」；`appended_allowed` → **橙**「文档在签署后被追加了内容」
+  （P≥2 可能授权，但绝不给绿勾）。旧 `eof_uncovered` 只在 `doc_verdict` 为空时兜底
+- ⚠️ **改字节伪造 P=1 测不到 DocMDP 路径**：改签名字典会破坏第一签摘要 → 在「签名无效」
+  处就截获。必须用 `SetDocMdpPerm(1)` 合法签出再追加
+- ⚠️ **旧断言会把 bug 固化成期望**：`coverseof` B1 曾断言「非末签不误报」，那正是漏判
+- 验证：`verify-pdf-docmdp.mjs` **26/26**；`coverseof` 21/21、`seal-embed` 16/16、
+  `rsa-openssl` 6/6、`ofd-closure-sign` 37/37
 
 ## OFD 保存
 `Doc_0/Signs/Sign_N/{Signature.xml, Seal.esl, SignedValue.dat}`。
@@ -132,7 +144,6 @@ SM2 用 RustCrypto `sm2 = "0.13"`，已弃 libsm（`g_table()` 8192 次点乘 wa
   **≤0.5px**。**这条是功能成立的唯一硬指标**
 
 ## 待办 / 已知缺口
-- **PDF 追加检测缺失**（见上，优先级最高）
 - `pdf_verify.rs` 补 SM2 分支（P1-2）：`OID_SM3` 已定义但落 `else { false }` **静默返 false**
 - **重叠章命中顺序反了**：`compute_seal_hit` 正序先命中即返回，绘制却后画在上（未修）
 - 证书仍 Mock 自签；「适应宽度」未落盘（`zoomMode` 仍 `'page'`）；`save_to` 仍空实现

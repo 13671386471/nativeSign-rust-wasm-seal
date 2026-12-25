@@ -7,8 +7,24 @@
 //! 4. 签名证书有效期
 //! 5. coversToEof：重新从 PDF 字节收集全部签名的 /ByteRange，判断最后一个
 //!    签名的覆盖终点是否等于当前文件长度（文件尾部有没有未签字节）
+//! 6. DocMDP（认证签名 / 修改检测权限）：ISO 32000-1 §12.8.2.2、ISO 32000-2 §12.8.2.2
 //!
 //! 说明：不做证书链信任校验（无内置信任列表），只校验签名与证书有效期。
+//!
+//! # 为什么必须做「尾部追加检测」与「DocMDP」
+//!
+//! 签名摘要只能回答「**我签过的那段字节**有没有变」。PDF 的增量更新允许在
+//! 文件尾部再追加一个完整的新版本（新 xref + trailer `/Prev` 指回旧 xref），
+//! 旧签名的 `ByteRange` 一个字节都没被动过，摘要照样通过 —— 但阅读器显示的是
+//! 新版本的内容。所以必须另外回答两个问题：
+//!
+//! | 问题 | 靠什么 | 本节实现 |
+//! |---|---|---|
+//! | 有没有**没被任何签名罩住**的字节 | `coversToEof` / `tail_uncovered_bytes` | `coverage()` |
+//! | 追加的那部分**是不是被授权**的 | DocMDP `/P` 值 | `analyze()` |
+//!
+//! 两个问题缺一不可：只有前者时，「合法的第二方会签」与「伪造的追加」看不出区别；
+//! 只有后者时，攻击者只要不写 DocMDP 就绕过了。所以两边都判，结论取最严。
 
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
@@ -58,6 +74,13 @@ pub struct PdfSigRecord {
     pub byte_range: Vec<i64>,
     /// /Contents 原始字节（PKCS#7 / 国密容器）
     pub contents: Vec<u8>,
+    /// DocMDP 权限（`/Reference` 里 `/TransformMethod /DocMDP` 的 `/TransformParams /P`）
+    ///
+    /// `None` = 该签名**不是**认证签名（普通批准签名）。
+    /// `Some(1|2|3)` = 认证签名，且该签名声明了「签完之后还允许改什么」。
+    pub doc_mdp_perm: Option<i32>,
+    /// 签名字典的对象号（用于和 Catalog `/Perms /DocMDP` 交叉核对）
+    pub sig_obj: Option<u32>,
 }
 
 impl PdfSigRecord {
@@ -71,7 +94,7 @@ impl PdfSigRecord {
 }
 
 /// 全文件签名对文件尾的覆盖情况（coversToEof）
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PdfCoverage {
     /// 文档中能找到合法 ByteRange 的签名条数
     pub total_signatures: usize,
@@ -81,6 +104,17 @@ pub struct PdfCoverage {
     pub covers_to_eof: bool,
     /// 文件尾部未被任何签名覆盖的字节数
     pub tail_uncovered_bytes: u64,
+    /// 被任一签名覆盖的字节总数（区间**并集**，不是简单求和）
+    ///
+    /// 与 `max_covered_end` 的区别：这是"真正被罩住的字节有多少"，
+    /// 能发现「中间被挖洞」的情况（比如把某段内容挪到 `ByteRange` 之外）。
+    pub covered_bytes: u64,
+    /// 未被覆盖的字节数（= 文件长度 − `covered_bytes`），含尾部与中间空洞
+    pub uncovered_bytes: u64,
+    /// 覆盖区间是否存在空洞（中间的字节没人签）
+    pub has_gap: bool,
+    /// 每个签名覆盖终点的升序列表 —— 即"修订版本边界"的近似
+    pub revision_ends: Vec<u64>,
 }
 
 fn resolve_pdf_obj<'a>(pdf: &'a lopdf::Document, obj: &'a lopdf::Object) -> Option<&'a lopdf::Object> {
@@ -127,8 +161,79 @@ fn record_from_dict(
         field_name,
         byte_range,
         contents,
+        doc_mdp_perm: read_doc_mdp_perm(pdf, dict),
+        sig_obj: None,
     })
 }
+
+/// 从签名字典的 `/Reference` 里读出 DocMDP 权限值 `P`
+///
+/// # 标准依据
+///
+/// ISO 32000-1 §12.8.2.2 / ISO 32000-2 §12.8.2.2（DocMDP）+ 表 253
+/// （签名引用字典 / signature reference dictionary）。认证签名必须在签名字典里
+/// 带一个引用字典，形状是：
+///
+/// ```text
+/// /Reference [ <<
+///     /Type /SigRef
+///     /TransformMethod /DocMDP
+///     /TransformParams << /Type /TransformParams  /P 1|2|3  /V /1.2 >>
+///     /DigestMethod /SHA256     ← 可选
+///     /Data <被签对象的引用>    ← 认证签名时指向 Catalog
+/// >> ]
+/// ```
+///
+/// `P` 的语义（ISO 32000-2 表 254）：
+///
+/// | P | 含义 | 允许的追加 |
+/// |---|---|---|
+/// | 1 | No changes permitted | **只有** DSS/文档时间戳这类规范豁免的增量；再签一枚批准签名即判失效 |
+/// | 2 | Form filling + signing | 填表单、加批准签名 |
+/// | 3 | + annotations | 上面全部 + 批注 |
+///
+/// ⚠️ 这里**只做结构读取，不做合法性判定**（「是否第一个签名」「是否唯一」
+/// 由 `analyze()` 判）。把两件事混在一起，会让「读不出 P」与「P 不合规」
+/// 无法区分，而这两者的处置完全不同：前者是「没声明」，后者是「声明了但违反」。
+fn read_doc_mdp_perm(pdf: &lopdf::Document, dict: &lopdf::Dictionary) -> Option<i32> {
+    let refs_obj = resolve_pdf_obj(pdf, dict.get(b"Reference").ok()?)?;
+    let refs = refs_obj.as_array().ok()?;
+
+    for item in refs {
+        let rd = match resolve_pdf_obj(pdf, item).and_then(|o| o.as_dict().ok()) {
+            Some(d) => d,
+            None => continue,
+        };
+        // /TransformMethod 必须是 /DocMDP（名字对象的字节形如 `DocMDP`）
+        let method = rd
+            .get(b"TransformMethod")
+            .ok()
+            .and_then(|o| resolve_pdf_obj(pdf, o))
+            .and_then(|o| match o {
+                lopdf::Object::Name(n) => Some(n.clone()),
+                _ => None,
+            });
+        if method.as_deref() != Some(b"DocMDP") {
+            continue;
+        }
+        // /TransformParams 里的 /P（缺省按 ISO 32000-1 表 254 视作 2）
+        let perm = rd
+            .get(b"TransformParams")
+            .ok()
+            .and_then(|o| resolve_pdf_obj(pdf, o))
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|tp| tp.get(b"P").ok())
+            .and_then(|o| match o {
+                lopdf::Object::Integer(i) => Some(*i as i32),
+                lopdf::Object::Real(f) => Some(*f as i32),
+                _ => None,
+            })
+            .unwrap_or(2);
+        return Some(perm.clamp(1, 3));
+    }
+    None
+}
+
 
 /// 从当前 PDF 字节重新收集全部签名记录
 ///
@@ -204,6 +309,8 @@ pub fn collect_pdf_signatures(pdf_bytes: &[u8]) -> Vec<PdfSigRecord> {
                 if let Some(id) = v_id {
                     seen.push(id);
                 }
+                let mut rec = rec;
+                rec.sig_obj = v_id.map(|(n, _)| n);
                 out.push(rec);
             }
         }
@@ -220,8 +327,9 @@ pub fn collect_pdf_signatures(pdf_bytes: &[u8]) -> Vec<PdfSigRecord> {
         if dict.get(b"ByteRange").is_err() || dict.get(b"Contents").is_err() {
             continue;
         }
-        if let Some(rec) = record_from_dict(&pdf, dict, "") {
+        if let Some(mut rec) = record_from_dict(&pdf, dict, "") {
             seen.push(*id);
+            rec.sig_obj = Some(id.0);
             out.push(rec);
         }
     }
@@ -234,27 +342,408 @@ pub fn collect_pdf_signatures(pdf_bytes: &[u8]) -> Vec<PdfSigRecord> {
 /// 口径：按覆盖终点（`ByteRange[2] + ByteRange[3]`）取最大值（即最后一个签名），
 /// 它 == 文件长度才算「覆盖到文件尾」。非最后签名的终点小于文件长度是正常的
 /// （后面还有续签的增量），不能据此判篡改。
+///
+/// # 为什么还要算「合并后的覆盖字节数」（`covered_bytes` / `has_gap`）
+///
+/// 只判 `max_end == len` 有一个盲区：**攻击者可以在中间挖洞**。
+/// 假设原文件 1000 字节，第一个签名 `ByteRange` 是 `[0,400,600,400]`
+/// （跳过 `/Contents` 那 200 字节）。攻击者再追加一个增量版本，但把新版本的
+/// 对象写在**旧文件 400~600 之间原本被跳过的那段**……实际做不到（那段是文件名
+/// 覆盖的 `/Contents`）。真正可行的挖洞方式是把对象写在被某签名**跳过**的区间里，
+/// 而这种跳过的区间只有 `/Contents` 一处，形状固定，所以实际风险很低。
+///
+/// 那为什么还要算？因为「区间**并集**」是 `coversToEof` 的正确底座：
+/// 判断"有没有字节没人保护"必须是集合覆盖率，而不是最大终点。
+/// 两者在正常情况下等价，一旦不等价（出现空洞），就说明文件结构异常，值得报出来。
 pub fn coverage(pdf_len: usize, sigs: &[PdfSigRecord]) -> PdfCoverage {
+    let len = pdf_len as u64;
     let mut max_end = 0u64;
     let mut count = 0usize;
+    let mut ends: Vec<u64> = Vec::new();
+    // (start, end) 半开区间，用于求并集
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+
     for s in sigs {
-        if let Some(end) = s.covered_end() {
-            count += 1;
-            if end > max_end {
-                max_end = end;
+        if s.byte_range.len() != 4 || s.byte_range.iter().any(|&v| v < 0) {
+            continue;
+        }
+        let (o1, l1, o2, l2) = (
+            s.byte_range[0] as u64,
+            s.byte_range[1] as u64,
+            s.byte_range[2] as u64,
+            s.byte_range[3] as u64,
+        );
+        // 越界的 ByteRange 不参与统计（`extract_content` 会判它无效）
+        if o1.saturating_add(l1) > len || o2.saturating_add(l2) > len {
+            continue;
+        }
+        count += 1;
+        let end = o2.saturating_add(l2);
+        ends.push(end);
+        if end > max_end {
+            max_end = end;
+        }
+        if l1 > 0 {
+            ranges.push((o1, o1 + l1));
+        }
+        if l2 > 0 {
+            ranges.push((o2, o2 + l2));
+        }
+    }
+
+    // 求区间并集总长
+    ranges.sort_unstable();
+    let mut covered = 0u64;
+    let mut cur: Option<(u64, u64)> = None;
+    for (a, b) in ranges {
+        match cur {
+            None => cur = Some((a, b)),
+            Some((ca, cb)) => {
+                if a <= cb {
+                    cur = Some((ca, cb.max(b)));
+                } else {
+                    covered += cb - ca;
+                    cur = Some((a, b));
+                }
             }
         }
     }
-    let len = pdf_len as u64;
+    if let Some((ca, cb)) = cur {
+        covered += cb - ca;
+    }
+
     let covers = count > 0 && max_end == len;
     let tail = if count == 0 || max_end >= len { 0 } else { len - max_end };
+    let uncovered = len.saturating_sub(covered);
+    // 正常情况下 uncovered 恰好等于「所有签名的 /Contents 区间 + 尾部」，
+    // 那部分本来就该是空的。判"有空洞"只针对**中间**：
+    // 只要存在某个签名覆盖范围之外的中间字节，就算 gap。这里用近似判据：
+    // 并集没有从 0 连续覆盖到 max_end。
+    let has_gap = count > 0 && covered < max_end;
+
+    ends.sort_unstable();
+    ends.dedup();
+
     PdfCoverage {
         total_signatures: count,
         max_covered_end: max_end,
         covers_to_eof: covers,
         tail_uncovered_bytes: tail,
+        covered_bytes: covered,
+        uncovered_bytes: uncovered,
+        has_gap,
+        revision_ends: ends,
     }
 }
+
+/// 数文件里有多少个 `%%EOF`（= 有多少个修订版本）
+///
+/// # 为什么这个指标有价值
+///
+/// PDF 的每一次增量更新都必须以 `%%EOF` 收尾，且新旧版本的字节都要保留。
+/// 所以：
+///
+/// ```text
+/// 修订版本数 = %%EOF 出现次数
+/// 未签名的修订数 = %%EOF 次数 − 签名条数 − 1（原始文档本身那一版）
+/// ```
+///
+/// 这个数字与 `covers_to_eof` 互补：
+///
+/// | 情形 | covers_to_eof | 未签名修订数 |
+/// |---|---|---|
+/// | 我方落 3 枚章 | true | 0 |
+/// | 别人追加一个伪造增量 | false | ≥ 1 |
+/// | 别人追加 + 我方未察觉（若该增量恰好被某签覆盖） | true | ≥ 1 |
+///
+/// 最后一行是关键：**理论上一枚签名可以既覆盖到文件尾、又不覆盖中间的某些字节**
+/// （因为 `ByteRange` 由攻击者重写）。此时只看 `covers_to_eof` 会漏判，
+/// 而修订数对不上会露馅。
+pub fn count_revisions(pdf_bytes: &[u8]) -> usize {
+    const MARK: &[u8] = b"%%EOF";
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + MARK.len() <= pdf_bytes.len() {
+        if &pdf_bytes[i..i + MARK.len()] == MARK {
+            n += 1;
+            i += MARK.len();
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+/// PDF 文档级签署状态 —— 把 coverage 与 DocMDP 合成一句可执行的结论
+///
+/// # `verdict` 的取值与处置
+///
+/// | verdict | 含义 | 该怎么做 |
+/// |---|---|---|
+/// | `clean` | 最后一签覆盖到文件尾，修订数与签名数自洽 | 正常 |
+/// | `appended` | 尾部有未被任何签名覆盖的字节 | **判为已被修改** |
+/// | `appended_denied` | 有追加，且认证签名声明 `P=1`（禁止任何改动） | **判为篡改**，比 `appended` 更重 |
+/// | `appended_allowed` | 有追加，但认证签名允许 `P≥2`（填表/加签/批注） | 提示「存在授权的后续变更」，不判失效 |
+/// | `revision_mismatch` | 修订数 > 签名数 + 1，存在没被签名的修订 | **判为已被修改** |
+/// | `undetermined` | 文件无签名 / 解析失败 | 无法判断 |
+#[derive(Clone, Debug, Default)]
+pub struct PdfDocStatus {
+    pub coverage: PdfCoverage,
+    pub mdp: PdfMdpReport,
+    /// 修订版本数（`%%EOF` 出现次数）
+    pub revisions: usize,
+    /// 未签名的修订版本数（`revisions − signatures − 1`，不小于 0）
+    pub unsigned_revisions: usize,
+    /// 见上表
+    pub verdict: String,
+    /// 给用户看的说明（每条一句）
+    pub notes: Vec<String>,
+}
+
+/// 综合判定一份 PDF 的签署完整性
+///
+/// 这是「PDF 侧封口」的验签端对应物：`pdf_verify::verify` 只回答单枚签名的
+/// 密码学有效性，本函数回答**文档层面**「签完之后还有没有人动过」。
+pub fn analyze(pdf_bytes: &[u8]) -> PdfDocStatus {
+    let mut st = PdfDocStatus::default();
+    let sigs = collect_pdf_signatures(pdf_bytes);
+    let cov = coverage(pdf_bytes.len(), &sigs);
+    let revs = count_revisions(pdf_bytes);
+    let unsigned = revs
+        .saturating_sub(cov.total_signatures)
+        .saturating_sub(1);
+
+    let mdp = analyze_mdp(pdf_bytes);
+
+    st.coverage = cov.clone();
+    st.mdp = mdp.clone();
+    st.revisions = revs;
+    st.unsigned_revisions = unsigned;
+
+    if cov.total_signatures == 0 {
+        st.verdict = "undetermined".to_string();
+        st.notes
+            .push("文档中没有可解析的签名，无法判断是否被修改。".to_string());
+        return st;
+    }
+
+    // ── P=1 + 有追加 → 直接判篡改（最强信号，优先于其它） ──
+    if !cov.covers_to_eof && mdp.present && mdp.perm == Some(1) {
+        st.verdict = "appended_denied".to_string();
+        st.notes.push(format!(
+            "认证签名声明了「不允许任何修改」(DocMDP /P 1)，但最后一枚签名之后仍有 {} 字节未覆盖 —— 追加内容违反了签署人声明。",
+            cov.tail_uncovered_bytes
+        ));
+        return st;
+    }
+
+    if !cov.covers_to_eof {
+        // 有追加但无法确定是否被授权
+        st.verdict = if mdp.present && mdp.perm.map(|p| p >= 2).unwrap_or(false) {
+            "appended_allowed".to_string()
+        } else {
+            "appended".to_string()
+        };
+        st.notes.push(format!(
+            "最后一枚签名的 ByteRange 终点为 {}，文件长度为 {}，尾部 {} 字节未被任何签名覆盖。",
+            cov.max_covered_end,
+            pdf_bytes.len(),
+            cov.tail_uncovered_bytes
+        ));
+        if mdp.present && mdp.perm.map(|p| p >= 2).unwrap_or(false) {
+            st.notes.push(format!(
+                "文档存在认证签名且允许后续变更 (DocMDP /P {})，追加部分可能是授权的填写/加签/批注。",
+                mdp.perm.unwrap_or(2)
+            ));
+        } else if mdp.present {
+            st.notes.push("认证签名的权限级别不明，无法确认追加内容是否被授权。".to_string());
+        } else {
+            st.notes
+                .push("文档没有 DocMDP 认证签名，无法证明追加内容被授权。".to_string());
+        }
+        return st;
+    }
+
+    // 覆盖到文件尾 —— 再核对修订数
+    if unsigned > 0 {
+        st.verdict = "revision_mismatch".to_string();
+        st.notes.push(format!(
+            "文件包含 {} 个修订版本(%%EOF)，但只有 {} 条签名；有 {} 个修订版本没有被任何签名固定。",
+            revs, cov.total_signatures, unsigned
+        ));
+        return st;
+    }
+
+    st.verdict = "clean".to_string();
+    st.notes.push(format!(
+        "最后一枚签名覆盖到文件尾，{} 个修订版本与 {} 条签名自洽。",
+        revs, cov.total_signatures
+    ));
+    if cov.has_gap {
+        st.notes.push(format!(
+            "注意：签名覆盖区间内部存在 {} 字节空洞（通常是被跳过的 /Contents），请结合签名值确认。",
+            cov.uncovered_bytes
+        ));
+    }
+    if mdp.present {
+        let p = mdp.perm.unwrap_or(0);
+        let desc = match p {
+            1 => "不允许任何修改",
+            2 => "允许填写表单与继续签名",
+            3 => "允许填写表单、继续签名与批注",
+            _ => "未知级别",
+        };
+        st.notes.push(format!(
+            "文档含认证签名「{}」(DocMDP /P {})：{}。",
+            if mdp.field_name.is_empty() { "-" } else { &mdp.field_name },
+            p,
+            desc
+        ));
+        if !mdp.perms_linked {
+            st.notes.push(
+                "该认证签名未登记在 Catalog 的 /Perms /DocMDP 上，严格实现不会按认证签名处理。"
+                    .to_string(),
+            );
+        }
+    } else {
+        st.notes.push(
+            "文档没有 DocMDP 认证签名：签名覆盖到文件尾，但签署人没有预先声明后续允许的修改范围。"
+                .to_string(),
+        );
+    }
+    st
+}
+
+/// DocMDP 分析结果 —— 回答「文件尾那部分追加，是被授权的吗」
+///
+/// # 两个必须分开的事实
+///
+/// | 事实 | 字段 |
+/// |---|---|
+/// | 文档里有没有认证签名（有没有人声明过「之后允许改什么」） | `present` |
+/// | 声明的是什么级别 | `perm` |
+/// | `/Perms /DocMDP` 是否真的指向那条认证签名 | `perms_linked` |
+/// | 认证签名是不是**第一个**签名（ISO 要求） | `is_first` |
+/// | 认证签名是否**唯一**（ISO 要求最多一个） | `unique` |
+///
+/// 任何一个不满足，都不能把「尾部有追加」解释成「合法会签」。
+#[derive(Clone, Debug, Default)]
+pub struct PdfMdpReport {
+    /// 文档里是否存在 DocMDP 认证签名
+    pub present: bool,
+    /// 认证签名的 `/P`（1/2/3）
+    pub perm: Option<i32>,
+    /// `Catalog /Perms << /DocMDP <sigd ref> >>` 是否指向那条认证签名
+    ///
+    /// 这是「文档级声明」。只有 `Signature` 上的 `/Reference` 而不写 `/Perms`，
+    /// 严格实现（Acrobat）**不会**把它当认证签名。两者都要有。
+    pub perms_linked: bool,
+    /// 认证签名是否为第一条签名（按覆盖终点排序取最早）
+    pub is_first: bool,
+    /// 认证签名是否唯一
+    pub unique: bool,
+    /// 认证签名字段名（便于报错定位）
+    pub field_name: String,
+    /// `/Perms` 里写的 DocMDP 对象号（若存在）
+    pub perms_sig_obj: Option<u32>,
+    /// 人类可读的问题描述（空 = 没发现问题）
+    pub issues: Vec<String>,
+}
+
+/// 从 Catalog 读 `/Perms << /DocMDP <ref> >>` 指向的签名字典对象号
+fn read_perms_docmdp(pdf: &lopdf::Document) -> Option<lopdf::ObjectId> {
+    let catalog = pdf.catalog().ok()?;
+    let perms = catalog.get(b"Perms").ok()?;
+    let perms = resolve_pdf_obj(pdf, perms)?;
+    let perms_dict = perms.as_dict().ok()?;
+    let mdp = perms_dict.get(b"DocMDP").ok()?;
+    let mdp = resolve_pdf_obj(pdf, mdp)?;
+    let _ = mdp.as_dict().ok()?;
+    // 需要原始引用（object id），resolved 之后就拿不到了，重新取
+    match perms_dict.get(b"DocMDP").ok()? {
+        lopdf::Object::Reference(id) => Some(*id),
+        _ => None,
+    }
+}
+
+/// 分析文档的 DocMDP 状态与「尾部追加是否被授权」
+///
+/// # 返回的 `PdfMdpReport` 该怎么用（**不要**直接判"文档已被修改"）
+///
+/// 认证签名缺失**本身不等于**篡改：绝大多数业务文件（包括本引擎的产物，
+/// 上线 DocMDP 之前的历史件）压根没有认证签名。所以：
+///
+/// - `present == false` → 只能说「没有声明修改权限」，结合 `coversToEof`
+///   一起判断。若同时 `covers_to_eof == false`，那"尾部有追加且无人授权"
+///   就是**实质性告警**。
+/// - `present == true` 且 `perm == Some(1)` 且 `covers_to_eof == false`
+///   → 追加的字节明确违反签署人声明 → **必然**是篡改或误操作。
+/// - `present == true` 且 `perm >= 2` → 允许填表单/加签/批注，
+///   尾部追加**可能是**合法的后续签署，不能仅凭此判失效。
+///
+/// 也就是说：`perm == 1 && !covers_to_eof` 是唯一能"一票判死"的组合。
+pub fn analyze_mdp(pdf_bytes: &[u8]) -> PdfMdpReport {
+    let mut rep = PdfMdpReport::default();
+    let pdf = match lopdf::Document::load_mem(pdf_bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            rep.issues.push("PDF 解析失败，无法判定 DocMDP".to_string());
+            return rep;
+        }
+    };
+
+    let sigs = collect_pdf_signatures(pdf_bytes);
+    let mdp_sigs: Vec<&PdfSigRecord> = sigs.iter().filter(|s| s.doc_mdp_perm.is_some()).collect();
+
+    if mdp_sigs.is_empty() {
+        // 没有认证签名 —— 不是错误，只记录「未声明」
+        return rep;
+    }
+
+    rep.present = true;
+    rep.unique = mdp_sigs.len() == 1;
+    rep.perm = mdp_sigs[0].doc_mdp_perm;
+    rep.field_name = mdp_sigs[0].field_name.clone();
+
+    if !rep.unique {
+        rep.issues.push(format!(
+            "存在 {} 条带 DocMDP 的签名；ISO 32000 规定一份文档最多一个认证签名",
+            mdp_sigs.len()
+        ));
+    }
+
+    // 是否第一个签名：按覆盖终点最小者视为最早的一签
+    let first_end = sigs
+        .iter()
+        .filter_map(|s| s.covered_end())
+        .min()
+        .unwrap_or(0);
+    let mdp_end = mdp_sigs[0].covered_end().unwrap_or(0);
+    rep.is_first = mdp_end == first_end;
+    if !rep.is_first {
+        rep.issues.push(
+            "认证签名不是文档中的第一个签名（ISO 32000-2 §12.8.2.2.1：DocMDP 签名必须是第一签）"
+                .to_string(),
+        );
+    }
+
+    // 与 Catalog /Perms /DocMDP 交叉核对
+    let perms_id = read_perms_docmdp(&pdf);
+    rep.perms_sig_obj = perms_id.map(|(n, _)| n);
+    rep.perms_linked = match (perms_id, mdp_sigs[0].sig_obj) {
+        (Some((pn, _)), Some(mn)) => pn == mn,
+        _ => false,
+    };
+    if !rep.perms_linked {
+        rep.issues.push(
+            "Catalog 的 /Perms /DocMDP 未指向该认证签名（严格实现不会把它当认证签名处理）"
+                .to_string(),
+        );
+    }
+
+    rep
+}
+
 
 fn fmt_stamp(v: i64) -> String {
     let y = v / 10_000_000_000;

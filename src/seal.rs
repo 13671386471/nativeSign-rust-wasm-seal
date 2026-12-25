@@ -43,6 +43,57 @@ pub const SEAL_W: f64 = 120.0;
 /// 落章印章的默认高度（PDF 点）
 pub const SEAL_H: f64 = 120.0;
 
+/// DocMDP 认证签名声明的修改权限级别（`/TransformParams /P`）
+///
+/// # 为什么是 2，不是 1
+///
+/// ISO 32000-2 §12.8.2.2.1 规定：**DocMDP 签名必须是文档的第一枚签名，
+/// 且一份文档最多只能有一个**。它的作用不是「再加一层封条」，而是
+/// 「由签署人预先声明，签完之后还允许改什么」。
+///
+/// | P | 含义 | 后果 |
+/// |---|---|---|
+/// | 1 | 不允许任何修改 | 本引擎自己再落第二枚章 → 合规阅读器立刻判认证签名失效 |
+/// | 2 | 允许填表单 + 继续签名 | 后续落章属于被授权的变更，第一签仍然有效 |
+/// | 3 | 再加批注 | 同 2，且允许加批注 |
+///
+/// 本产品的核心流程是「多方连续落章」（落一枚章嵌一次增量），所以第一枚章
+/// 必须声明 `P=2`。若这里改成 1，第二个人的章一落，第一个人的认证签名
+/// 就会被 Acrobat / 福昕判成「文档已被修改」—— 那是**配置错误**，不是安全事件。
+///
+/// 想获得「落完章就彻底不许改」的强封口效果，正确做法不是把这里改成 1，
+/// 而是依靠 `pdf_verify::coverage` 的尾部追加检测 + 本文档末尾的
+/// `%%EOF` 修订数比对：这两者能发现「签后又被追加」，且不依赖阅读器的
+/// 权限解释，检查端自己就能判。
+pub const DOC_MDP_PERM: i32 = 2;
+
+// ── 运行时覆盖（默认不设，走上面的 2）──────────────────────────────
+//
+// 为什么需要覆盖：`P=1` 的场景是真实存在的 —— 比如「最终归档件，
+// 签完就彻底锁死」。但它是**调用方的业务决定**，不能写死在引擎里，
+// 否则多方会签的产品流程直接崩掉。
+//
+// 另外这让我们能真正验证 `appended_denied` 那条一票判死的分支：
+// 用 P=2 的产物去「伪造一个 P=1」必须改签名字典，那会破坏第一签的
+// 摘要 → 验签先在「签名无效」处截获，永远走不到 DocMDP 判定。
+// 只有用**合法签出的 P=1 文档**再追加，才能测到那条路径。
+thread_local! {
+    static MDP_PERM_OVERRIDE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// 设置本次落章使用的 DocMDP 权限级别；传 `None` 恢复默认（2）
+///
+/// 只接受 1/2/3，其它值按默认 2 处理 —— 非法 P 会让合规阅读器
+/// 直接忽略整条认证签名，不如退回安全默认。
+pub fn set_doc_mdp_perm(p: Option<i32>) {
+    MDP_PERM_OVERRIDE.with(|c| c.set(p.filter(|v| (1..=3).contains(v))));
+}
+
+/// 当前生效的 DocMDP 权限级别
+pub fn current_doc_mdp_perm() -> i32 {
+    MDP_PERM_OVERRIDE.with(|c| c.get()).unwrap_or(DOC_MDP_PERM)
+}
+
 /// 由「章中心在页内的归一化坐标」算落章矩形的左上角（PDF 点）。
 ///
 /// 传进来的鼠标位置语义是「**点击点 = 印章中心**」，这里换算成左上角，
@@ -319,6 +370,14 @@ impl SealEngine {
         // 进入增量模式：新对象写进 inc.new_document，旧字节原样保留。
         let mut inc = lopdf::IncrementalDocument::create_from(data.to_vec(), prev);
 
+        // 判断本次是不是「文档第一次签名」—— 只有第一签才能带 DocMDP。
+        //
+        // ISO 32000-2 §12.8.2.2.1：认证签名必须是文档的第一枚签名字段，
+        // 且一份文档最多一个。判定依据是**现有字节里是否已经有签名**，
+        // 不能用「本次 pending 的长度」—— 那可能是同一轮里落的多枚章。
+        let is_first_signature = crate::pdf_verify::collect_pdf_signatures(data).is_empty();
+        let mut need_perms = is_first_signature;
+
         let mut seal_metas: Vec<SealEmbedMeta> = Vec::new();
 
         for (idx, seal) in pending.iter().enumerate() {
@@ -436,7 +495,7 @@ impl SealEngine {
             ]);
 
             let sign_time = "D:20260710163000+08'00'";
-            let sig_dict = lopdf::Dictionary::from_iter([
+            let mut sig_pairs: Vec<(&str, lopdf::Object)> = vec![
                 ("Type", "Sig".into()),
                 ("Filter", "Adobe.PPKLite".into()),
                 ("SubFilter", "adbe.pkcs7.detached".into()),
@@ -445,7 +504,43 @@ impl SealEngine {
                 ("M", sign_time.into()),
                 ("Name", lopdf::Object::String(seal.seal_info.seal_name.as_bytes().to_vec(), lopdf::StringFormat::Literal)),
                 ("Reason", lopdf::Object::String(b"Sign".to_vec(), lopdf::StringFormat::Literal)),
-            ]);
+            ];
+
+            // ━━ DocMDP：本枚是不是「认证签名」 ━━
+            //
+            // 只有文档的**第一枚**签名可以带 DocMDP（ISO 32000-2 §12.8.2.2.1），
+            // 后续落章一律不带 —— 带了就是「同一文档多个认证签名」，属非法结构。
+            //
+            // /Data 指向 Catalog：认证签名保护的是「整个文档修订」，语义上就是
+            // 指向文档根。Acrobat 校验时会核对这点，指向别的对象会被判不合规。
+            let is_mdp = need_perms;
+            if is_mdp {
+                let sig_ref = lopdf::Dictionary::from_iter([
+                    ("Type", "SigRef".into()),
+                    ("TransformMethod", lopdf::Object::Name(b"DocMDP".to_vec())),
+                    (
+                        "TransformParams",
+                        lopdf::Object::Dictionary(lopdf::Dictionary::from_iter([
+                            ("Type", "TransformParams".into()),
+                            ("P", lopdf::Object::Integer(current_doc_mdp_perm() as i64)),
+                            ("V", "1.2".into()),
+                        ])),
+                    ),
+                    ("DigestMethod", lopdf::Object::Name(
+                        match algorithm {
+                            ses::SealAlgorithm::Sm2 => b"SM3".to_vec(),
+                            ses::SealAlgorithm::Rsa => b"SHA256".to_vec(),
+                        }
+                    )),
+                    ("Data", lopdf::Object::Reference((catalog_id, 0))),
+                ]);
+                sig_pairs.push((
+                    "Reference",
+                    lopdf::Object::Array(vec![lopdf::Object::Dictionary(sig_ref)]),
+                ));
+            }
+
+            let sig_dict = lopdf::Dictionary::from_iter(sig_pairs);
             let sig_dict_id = inc.new_document.add_object(lopdf::Object::Dictionary(sig_dict));
 
             // 4. 创建 Widget 注释
@@ -476,6 +571,32 @@ impl SealEngine {
 
             // 6. 添加到 AcroForm /Fields
             add_field_to_acroform(&mut inc, catalog_id, widget_id)?;
+
+            // 6b. 登记 Catalog 的 /Perms << /DocMDP <sigref> >>
+            //
+            // ## 为什么必须写这一处，只写签名自身的 /Reference 不够
+            //
+            // ISO 32000-1 §12.8.4 / ISO 32000-2 §12.8.4「Permissions」：
+            // 认证签名除了在**签名字典**里带 `/Reference /DocMDP`，
+            // 还必须在 **Catalog** 的 `/Perms` 字典里被登记：
+            //
+            // ```text
+            // Catalog << /Perms << /DocMDP 12 0 R >> >>
+            // ```
+            //
+            // Acrobat / 福昕 判定「是不是认证签名」读的是 `/Perms /DocMDP`，
+            // 而不是去遍历所有签名的 `/Reference`。只写前者时，签名看起来
+            // 完全正常（摘要、签名值都对），但阅读器不认为它声明过修改权限 ——
+            // 后续追加内容不会被判违规，等于白写。
+            //
+            // 这也是本引擎 PDF 侧「封口」的落点：认证签名 + `/Perms` 登记
+            // 之后，任何未授权的后续增量都会被合规阅读器标红。
+            if is_mdp && need_perms {
+                set_catalog_perms_docmdp(&mut inc, (catalog_id, 0), sig_dict_id)?;
+                // 同一轮里若落了多枚章，只有第一枚是认证签名；
+                // 后续枚不能再改 /Perms（否则最后一个覆盖掉第一个，且违反唯一性）。
+                need_perms = false;
+            }
 
             seal_metas.push(SealEmbedMeta {
                 sig_dict_id,
@@ -641,6 +762,81 @@ fn add_field_to_acroform(
         let cat_dict = catalog.as_dict_mut().map_err(|e| format!("Catalog非字典: {}", e))?;
         cat_dict.set("AcroForm", lopdf::Object::Reference(acro_id));
     }
+
+    Ok(())
+}
+
+/// 在 Catalog 里登记 `/Perms << /DocMDP <sig_dict_id> >>`
+///
+/// # 标准依据与两个易错点
+///
+/// ISO 32000-1 §12.8.4 / ISO 32000-2 §12.8.4（Permissions）：
+/// Catalog 的 `/Perms` 字典用 `/DocMDP` 指向认证签名的**签名字典**。
+/// 阅读器据此认定「这份文档被认证过，且签署人声明了修改权限」。
+///
+/// 易错点：
+/// 1. **`/Perms` 可能已存在**（别的工具写过 `/UR3` 等使用权签名）。
+///    必须 merge，不能整个覆盖 —— 直接 `set("Perms", ...)` 会把原有条目抹掉，
+///    等于破坏了别人的使用权签名声明。
+/// 2. **`/Perms` 可能是间接引用**（`/Perms 5 0 R`）。这时要先把那个对象
+///    clone 进新版本再改，不能就地改（旧版本的字节不能动）。
+fn set_catalog_perms_docmdp(
+    inc: &mut lopdf::IncrementalDocument,
+    catalog_id: lopdf::ObjectId,
+    sig_dict_id: lopdf::ObjectId,
+) -> Result<(), String> {
+    inc.opt_clone_object_to_new_document(catalog_id)
+        .map_err(|e| format!("Catalog复制到新版本失败: {}", e))?;
+
+    // `/Perms` 是否为间接引用？是则 clone 那个对象
+    let perms_ref: Option<lopdf::ObjectId> = {
+        let cat = inc
+            .new_document
+            .get_object(catalog_id)
+            .map_err(|e| format!("Catalog获取失败: {}", e))?;
+        let dict = cat.as_dict().map_err(|e| format!("Catalog非字典: {}", e))?;
+        dict.get(b"Perms")
+            .ok()
+            .and_then(|o| o.as_reference().ok())
+    };
+
+    if let Some(pid) = perms_ref {
+        inc.opt_clone_object_to_new_document(pid)
+            .map_err(|e| format!("Perms复制到新版本失败: {}", e))?;
+        let perms = inc
+            .new_document
+            .get_object_mut(pid)
+            .map_err(|e| format!("Perms获取失败: {}", e))?;
+        let pd = perms.as_dict_mut().map_err(|e| format!("Perms非字典: {}", e))?;
+        pd.set("DocMDP", lopdf::Object::Reference(sig_dict_id));
+        return Ok(());
+    }
+
+    // 已有内联 /Perms 字典 → merge
+    let mut perms_dict = {
+        let cat = inc
+            .new_document
+            .get_object(catalog_id)
+            .map_err(|e| format!("Catalog获取失败: {}", e))?;
+        let dict = cat.as_dict().map_err(|e| format!("Catalog非字典: {}", e))?;
+        match dict.get(b"Perms") {
+            Ok(lopdf::Object::Dictionary(d)) => d.clone(),
+            _ => lopdf::Dictionary::new(),
+        }
+    };
+    perms_dict.set("DocMDP", lopdf::Object::Reference(sig_dict_id));
+
+    let cat = inc
+        .new_document
+        .get_object_mut(catalog_id)
+        .map_err(|e| format!("Catalog获取失败: {}", e))?;
+    let dict = cat.as_dict_mut().map_err(|e| format!("Catalog非字典: {}", e))?;
+    dict.set("Perms", lopdf::Object::Dictionary(perms_dict));
+
+    web_sys::console::log_1(&format!(
+        "[embed_pdf] 已登记 Catalog /Perms /DocMDP → {} 0 R（认证签名, P={}）",
+        sig_dict_id.0, current_doc_mdp_perm()
+    ).into());
 
     Ok(())
 }

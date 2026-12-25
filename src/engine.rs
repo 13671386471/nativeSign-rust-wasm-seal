@@ -1135,6 +1135,10 @@ impl DocumentEngine {
         // 这里一律重新解析当前字节里的 /ByteRange 与 /Contents。
         let sigs = crate::pdf_verify::collect_pdf_signatures(data);
         let cov = crate::pdf_verify::coverage(data.len(), &sigs);
+        // 文档级判定：覆盖情况 + DocMDP + 修订版本数三者合一。
+        // 只看 byte_range 终点会漏掉「中间被挖洞」与「多个未签名修订」两种手法，
+        // 所以这里一并算出来，交给 UI 决定结论口径。
+        let doc_status = crate::pdf_verify::analyze(data);
 
         // 定位「当前这枚章」对应的签名记录：
         // 1. 本次会话新落的章：embed 时写死 /T = SigSeal_{seal.id}
@@ -1171,6 +1175,12 @@ impl DocumentEngine {
                     "is_last_signature": false,
                     "total_signatures": cov.total_signatures,
                     "file_len": data.len(),
+                    "doc_verdict": doc_status.verdict,
+                    "doc_notes": doc_status.notes,
+                    "revision_count": doc_status.revisions,
+                    "unsigned_revisions": doc_status.unsigned_revisions,
+                    "mdp_present": doc_status.mdp.present,
+                    "mdp_perm": doc_status.mdp.perm,
                     "signature_source": "pdf",
                     "error": "当前 PDF 中未找到该签章对应的签名对象（可能已被移除）"
                 })
@@ -1204,6 +1214,31 @@ impl DocumentEngine {
             "total_signatures": cov.total_signatures,
             "covered_end": rec_end,
             "file_len": data.len(),
+            // ── 文档级完整性（不依赖具体某一枚章）──
+            // `doc_verdict` 是「文档层面有没有被改过」的权威结论：
+            //   clean / appended / appended_denied / appended_allowed /
+            //   revision_mismatch / undetermined
+            //
+            // 与 covers_to_eof 的分工：后者只看"尾部有没有多出来的字节"，
+            // 前者还会核对修订版本数与签名数是否自洽（能发现中间被挖洞），
+            // 并在存在 DocMDP 认证签名时判断追加是否被授权。
+            "doc_verdict": doc_status.verdict,
+            "doc_notes": doc_status.notes,
+            "revision_count": doc_status.revisions,
+            "unsigned_revisions": doc_status.unsigned_revisions,
+            "covered_bytes": cov.covered_bytes,
+            "uncovered_bytes": cov.uncovered_bytes,
+            "has_gap": cov.has_gap,
+            // ── DocMDP 认证签名（PDF 侧"封口"的落点）──
+            // mdp_present=false 只表示"没有声明修改权限"，**不等于**被篡改；
+            // mdp_perm=1 且尾部有追加才是唯一能一票判死的组合。
+            "mdp_present": doc_status.mdp.present,
+            "mdp_perm": doc_status.mdp.perm,
+            "mdp_is_first": doc_status.mdp.is_first,
+            "mdp_unique": doc_status.mdp.unique,
+            "mdp_perms_linked": doc_status.mdp.perms_linked,
+            "mdp_field_name": doc_status.mdp.field_name,
+            "mdp_issues": doc_status.mdp.issues,
             "signature_source": "pdf",
             "error": out.error,
         })

@@ -2251,6 +2251,36 @@ pub async fn get_document_data() -> Vec<u8> {
     with_engine(|engine| engine.doc.state.raw_data.clone())
 }
 
+/// 设置第一枚章写入的 DocMDP 认证签名权限级别
+///
+/// - `perm` = 0 / 不传 → 恢复默认（2：允许填表单与继续签名）
+/// - `perm` = 1 → 归档件，禁止任何后续修改
+/// - `perm` = 2 / 3 → 允许填表单加签（3 再加批注）
+///
+/// # 什么时候该用 1
+///
+/// 默认 2 是因为本产品的核心流程是多方连续落章 —— `P=1` 会让第二个人的章
+/// 一落就把第一个人写下的认证签名判成失效（那是配置错误，不是安全事件）。
+/// 只有「这一份就是要归档、之后绝不再动」的场景才该设 1。
+///
+/// 取值越界（负数 / >3）按默认处理：非法 `/P` 会让合规阅读器直接忽略
+/// 整条认证签名，静默退化成「没有认证签名」比报错更难排查。
+#[wasm_bindgen]
+pub fn set_doc_mdp_perm(perm: i32) {
+    let p = if (1..=3).contains(&perm) { Some(perm) } else { None };
+    crate::seal::set_doc_mdp_perm(p);
+    web_sys::console::log_1(&format!(
+        "[docmdp] 认证签名权限级别 = P={}",
+        crate::seal::current_doc_mdp_perm()
+    ).into());
+}
+
+/// 读取当前生效的 DocMDP 权限级别（调试 / 测试用）
+#[wasm_bindgen]
+pub fn get_doc_mdp_perm() -> i32 {
+    crate::seal::current_doc_mdp_perm()
+}
+
 /// 设置签署配置 (由前端 applyConfig 调用)
 #[wasm_bindgen]
 pub fn set_sign_config(algorithm: &str, is_sm2_seal: bool, sign_mode: &str, file_format: &str) {

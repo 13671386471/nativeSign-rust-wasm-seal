@@ -203,6 +203,21 @@ function createOFDPlugin(wasmModule) {
     return mod.set_sign_config(algorithm, isSm2Seal, signMode, fileFormat);
   }
 
+  /**
+   * 设置第一枚章写入的 DocMDP 认证签名权限级别。
+   *   0 / 未传 → 恢复默认 2（允许填表单与继续签名，适配多方连续落章）
+   *   1        → 归档件，禁止任何后续修改
+   *   2 / 3    → 允许填表单加签（3 再加批注）
+   */
+  function SetDocMdpPerm(perm) {
+    return mod.set_doc_mdp_perm(perm);
+  }
+
+  /** 读取当前生效的 DocMDP 权限级别 */
+  function GetDocMdpPerm() {
+    return mod.get_doc_mdp_perm();
+  }
+
   async function EmbedSignatures() {
     return mod.embed_signatures();
   }
@@ -669,6 +684,8 @@ function createOFDPlugin(wasmModule) {
     SetCurrentSealInfo,
     GetDocumentData,
     SetSignConfig,
+    SetDocMdpPerm,
+    GetDocMdpPerm,
     EmbedSignatures,
     RollbackUnembeddedSeals,
     ValidateSealImage,
