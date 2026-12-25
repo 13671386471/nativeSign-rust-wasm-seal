@@ -340,6 +340,87 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
         _ => (false, "签名者身份未知（证书链未受信，未配置对应根证书）。"),
     };
 
+    // ── 封口签名状态（文档级）──────────────────────────────
+    //
+    // # 为什么单独一行、且**不影响**上面的有效性结论
+    //
+    // 两个问题必须分开回答：
+    //   1. 「这一枚章的签名有效吗」→ 上面的 title（决定性结论）
+    //   2. 「保存后的最终状态被固定住了吗」→ 这一行（补充说明）
+    //
+    // 标准（GB/T 33190）没要求 OFD 必须有封口签名。把「没有封口」判成
+    // 「签名无效」会误伤全部历史文件与本功能上线前的产物 —— 它们的签名
+    // 本身完全有效，只是少了一层全包保护。所以这里**只陈述事实**，
+    // 措辞上明确区分「缺保护」与「已失效」。
+    let closure_present = vr
+        .get("closure_present")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let closure_checked = vr
+        .get("closure_checked")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let closure_ok = vr
+        .get("closure_verify_ok")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let closure_count = vr
+        .get("closure_sign_count")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let total_sigs = vr
+        .get("total_signatures")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let closure_note = vr
+        .get("closure_note")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // 封口签名自己验不过 —— 决定主结论是否要降级（见下方 title 判断）
+    let closure_failed = avail && total_sigs > 0 && closure_present && closure_checked && !closure_ok;
+
+    // Some(文案, 是否警告色)
+    let closure_line: Option<(String, bool)> = if !avail || total_sigs == 0 {
+        // 没有签名或压根不是 OFD（PDF 没有这个概念）→ 不提这件事，
+        // 免得用户以为「PDF 也该有封口签名」
+        None
+    } else if closure_present && closure_checked && !closure_ok {
+        // 这一档已经升格为**主结论**（见 title 的 `closure_failed` 分支），
+        // 这里只补工程细节（是哪个文件不符），不重复「已被改动」的结论。
+        let detail = vr
+            .get("closure_error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        Some((
+            if detail.is_empty() {
+                "封口签名校验未通过（未取得具体不符的文件）。".to_string()
+            } else {
+                format!("封口签名校验未通过：{}", detail)
+            },
+            true,
+        ))
+    } else if closure_present && closure_checked && closure_ok {
+        Some((
+            format!(
+                "保存后的全部内容已由封口签名固定（共 {} 条签名{}），当前未被改动。",
+                total_sigs,
+                if closure_count > 1 {
+                    format!("，含 {} 条封口", closure_count)
+                } else {
+                    String::new()
+                }
+            ),
+            false,
+        ))
+    } else if !closure_note.is_empty() {
+        // 缺封口 / 封口后又追加了章 —— 用引擎给的原文
+        Some((closure_note, true))
+    } else {
+        None
+    };
+
     // (标题, 说明行, 背景, 边框, 图标底色, 图标)
     let (title, lines, bg, bd, ico_bg, ico): (&str, Vec<String>, &str, &str, &str, &str) =
         if !signed {
@@ -365,6 +446,35 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
                 "签名无效",
                 vec![
                     "签名应用后，该文档已被修改。".to_string(),
+                    trust_line.to_string(),
+                ],
+                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+            )
+        } else if closure_failed {
+            // ── 封口签名校验失败 → 必须压过「本章签名有效」的绿色结论 ──
+            //
+            // ## 为什么这一档要排在「签名有效」之前
+            //
+            // 落章签名按 18.1 排除了三类文件，其中页注释决定「章画在哪」。
+            // 所以「挪章」时落章签名照样全绿、封口签名必然失配。
+            //
+            // 实测现象（`test/verify-ofd-closure-detect.mjs`）：改动
+            // `Boundary` 后，落章那条报「签名应用后，该文档没有修改」，
+            // 封口那条报「Annotation.xml 摘要不符」。若主结论仍显示绿色
+            // 「签名有效」，用户看到勾就放心了，根本不会往下读那行小字 ——
+            // 等于把最严重的告警藏在最不显眼的位置。
+            //
+            // 结论取舍：**整包在保存后被改过**这个事实，比「这一枚章的
+            // 签名本身有效」重要得多。宁可让主结论降级为「文档已被修改」，
+            // 也不能给出一个让人安心的绿勾。
+            (
+                "文档已被修改",
+                vec![
+                    "封口签名（保存时对全包做的签名）校验失败：保存后文档内容发生过变更。"
+                        .to_string(),
+                    "上方「签名状态」中的本章签名可能仍然有效 —— 落章签名不保护印章位置所在的注释文件，"
+                        .to_string(),
+                    "因此「章挪了位置」「多出/少了章」这类篡改只能由封口签名发现。".to_string(),
                     trust_line.to_string(),
                 ],
                 "#fff2f0", "#ffccc7", "#ff4d4f", "×",
@@ -461,6 +571,29 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
         })
         .collect();
 
+    // 封口状态行 —— 独立成块，与上面的「这一枚章是否有效」视觉上分开，
+    // 避免用户把「缺封口」误读成「章无效」
+    let closure_html = match &closure_line {
+        Some((text, warn)) => {
+            let (cbg, cbd, cico, clabel) = if *warn {
+                ("#fffbe6", "#ffe58f", "#faad14", "封口状态")
+            } else {
+                ("#f6ffed", "#b7eb8f", "#52c41a", "封口状态")
+            };
+            format!(
+                r#"  <div style="padding:10px 14px;border-radius:6px;background:{cbg};border:1px solid {cbd};margin-bottom:14px;">
+    <div style="font-size:12px;color:#8c8c8c;margin-bottom:4px;">{clabel}</div>
+    <div style="font-size:13px;color:#434343;line-height:1.8;">{text}</div>
+  </div>"#,
+                cbg = cbg,
+                cbd = cbd,
+                clabel = clabel,
+                text = esc(text)
+            )
+        }
+        None => String::new(),
+    };
+
     let html = format!(
         r#"<div style="width:520px;max-height:82vh;overflow:auto;background:#fff;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.18);padding:18px 20px;box-sizing:border-box;font-family:{font};font-size:13px;color:#262626;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
@@ -476,6 +609,7 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
       </div>
     </div>
   </div>
+{closure_html}
   <div>{rows}</div>
   <div style="text-align:right;margin-top:14px;"><button id="__seal_verify_ok" style="padding:6px 20px;border:1px solid #d9d9d9;background:#fff;border-radius:4px;cursor:pointer;font-size:13px;">关闭</button></div>
 </div>"#,
@@ -486,6 +620,7 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
         ico = ico,
         title = esc(title),
         lines_html = lines_html,
+        closure_html = closure_html,
         rows = rows
     );
 

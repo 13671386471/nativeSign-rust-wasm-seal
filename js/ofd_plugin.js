@@ -141,6 +141,52 @@ function createOFDPlugin(wasmModule) {
     return mod.save_to(fileName, format, flags);
   }
 
+  /**
+   * 取最近一次保存产生的锚点（JSON 字符串）
+   *
+   * ## 业务侧必须做的事
+   *
+   * 保存 OFD 后立刻取这份锚点，**存到文档之外**（数据库 / 邮件 / 时间戳
+   * 服务）。它是唯一能发现「封口签名被整条剥离」的手段 —— 签名无法自证
+   * 存在过，只有外部记录能。
+   *
+   * 返回形如：
+   * ```json
+   * {"version":1,"sign_set_sm3":"…","package_sm3":"…","max_sign_id":"s2",
+   *  "sign_count":3,"closure_count":1,"closure_id":"s2","created_at":"…"}
+   * ```
+   * 未保存过 OFD 时返回 `{"error":"…"}`。
+   */
+  function GetSaveAnchor() {
+    return mod.get_save_anchor();
+  }
+
+  /**
+   * 用外部锚点校验当前文档
+   * @param {string} anchorJson - 签发时 GetSaveAnchor() 的原文
+   * @returns {{ok:boolean, mismatches:string[], note:string, actual:object}}
+   */
+  function VerifyAgainstAnchor(anchorJson) {
+    try {
+      return JSON.parse(mod.verify_against_anchor(anchorJson));
+    } catch (e) {
+      return { ok: false, mismatches: ['parse'], note: '锚点结果解析失败: ' + e };
+    }
+  }
+
+  /**
+   * 只查「有没有封口签名」（轻量，不验 SM2）
+   * @returns {{applicable:boolean, present?:boolean, id?:string,
+   *            total_signatures?:number, closure_sign_count?:number, note?:string}}
+   */
+  function GetClosureStatus() {
+    try {
+      return JSON.parse(mod.get_closure_status());
+    } catch (e) {
+      return { applicable: false, note: '封口状态读取失败: ' + e };
+    }
+  }
+
   // ============================================================
   // SES 签章 API (新增)
   // ============================================================
@@ -534,6 +580,9 @@ function createOFDPlugin(wasmModule) {
     getDocProperty,
     SetDocProperty,
     SaveTo,
+    GetSaveAnchor,
+    VerifyAgainstAnchor,
+    GetClosureStatus,
     CloseDoc,
     getSignaturesCount,
     GetSealInfoJson,

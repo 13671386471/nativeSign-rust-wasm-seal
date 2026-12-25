@@ -2119,6 +2119,47 @@
       if (!docData || !docData.length) { toast('保存成功，但读取文件数据失败'); return; }
 
       download(docData, baseName(S.fileName) + '_signed.' + fmt, 'application/' + fmt);
+
+      // ── 外部锚点（只有 OFD 有）──────────────────────────────
+      //
+      // 必须在 SaveTo 之后立刻取：锚点描述的是「刚保存出去的那份字节」。
+      //
+      // ## 这段代码为什么只是打印而不是自动下载
+      //
+      // 锚点要被「文档之外」的一方持有才有意义。浏览器端唯一诚实的做法
+      // 是把它交给调用方（OpenSign 后端），由业务库存进数据库/邮件。
+      // 若在这里自作主张多下一个 .json 文件，用户很可能会和 OFD 一起
+      // 丢进同一个文件夹 —— 那等于把钥匙和锁放在一起，锚点就白做了。
+      //
+      // 所以：控制台完整打印 + toast 提示长度，业务侧接 API 时直接
+      // 调 p.GetSaveAnchor() 取同一份数据。
+      if (fmt === 'ofd' && typeof p.GetSaveAnchor === 'function') {
+        try {
+          var anchor = await p.GetSaveAnchor();
+          var obj = JSON.parse(anchor);
+          if (obj && obj.error) {
+            console.warn('[save] 未取得锚点:', obj.error);
+          } else {
+            console.log(
+              '%c[锚点] 请把下面这段存到文档之外（数据库/邮件/时间戳服务），' +
+              '否则封口签名被整条剥离时无从发现：',
+              'color:#fa8c16;font-weight:600'
+            );
+            console.log(anchor);
+            window.__lastOfdAnchor = anchor;   // 便于业务侧取用/联调
+            toast(
+              '已保存并下载（' + fmt.toUpperCase() + '，' +
+              (docData.length / 1024).toFixed(1) + ' KB）；' +
+              '锚点已生成，请交业务侧留存'
+            );
+            await refreshSeals();
+            return;
+          }
+        } catch (anchorErr) {
+          console.warn('[save] 读取锚点失败:', anchorErr);
+        }
+      }
+
       toast('已保存并下载（' + fmt.toUpperCase() + '，' + (docData.length / 1024).toFixed(1) + ' KB）');
 
       await refreshSeals();

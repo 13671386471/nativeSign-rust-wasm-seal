@@ -79,6 +79,121 @@ let sm3ok = true;
 try { nodeCrypto.createHash('sm3'); } catch { sm3ok = false; }
 const sm3 = (b) => { const h = nodeCrypto.createHash('sm3'); h.update(b); return h.digest(); };
 
+/* -----------------------------------------------------------------------------
+ * 构造「封口签名被整条剥离」的样本
+ * -----------------------------------------------------------------------------
+ * 这是本轮攻击模型的**唯一**真实实现：删掉封口签名目录，并从
+ * Signatures.xml 里删掉对应那一行，其余字节一律不动。
+ *
+ * 为什么要自己重打包而不是用 sol
+ * 因为 Node 没有内置 zip 写库，而本项目其他测试也一直手写 ZIP 读写
+ * （见上方 unzip）。这里复用同一套格式认知：store（method 0）写入，
+ * 不写 extra field、不写注释 —— 生成的是结构合法但字节与原件不同的包，
+ * 正合需要（我们验的是「签名条目集合」，不是「字节完全相同」）。
+ */
+function zipStore(entries) {
+  // entries: [{name, data}]
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const crc = crc32(data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);       // version needed
+    lh.writeUInt16LE(0, 6);        // flags
+    lh.writeUInt16LE(0, 8);        // method = store
+    lh.writeUInt16LE(0, 10);       // time
+    lh.writeUInt16LE(0, 12);       // date
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(data.length, 18);
+    lh.writeUInt32LE(data.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    lh.writeUInt16LE(0, 28);
+    locals.push(lh, nameBuf, data);
+
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(0, 8);
+    ch.writeUInt16LE(0, 10);
+    ch.writeUInt16LE(0, 12);
+    ch.writeUInt16LE(0, 14);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(data.length, 20);
+    ch.writeUInt32LE(data.length, 24);
+    ch.writeUInt16LE(nameBuf.length, 28);
+    ch.writeUInt16LE(0, 30);
+    ch.writeUInt16LE(0, 32);
+    ch.writeUInt16LE(0, 34);
+    ch.writeUInt16LE(0, 36);
+    ch.writeUInt32LE(0, 38);
+    ch.writeUInt32LE(offset, 42);
+    centrals.push(ch, nameBuf);
+
+    offset += lh.length + nameBuf.length + data.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...locals, centralBuf, eocd]);
+}
+
+let CRC_TABLE = null;
+function crc32(buf) {
+  if (!CRC_TABLE) {
+    CRC_TABLE = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      CRC_TABLE[i] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function stripClosure(buf, files, listEntries) {
+  const closures = listEntries.filter(e => e.type === 'Sign');
+  if (!closures.length) return null;
+  const dropDirs = new Set(
+    closures.map(e => e.baseLoc.replace(/^\//, '').replace(/\/Signature\.xml$/, ''))
+  );
+  // 保留：除封口目录外的全部条目
+  const kept = [...files.entries()].filter(([k]) =>
+    ![...dropDirs].some(d => k === d || k.startsWith(d + '/')));
+  // 重写 Signatures.xml：删掉 Type="Sign" 那几行，MaxSignId 退回到剩余最大值
+  const remaining = listEntries.filter(e => e.type !== 'Sign');
+  const listKey = 'Doc_0/Signs/Signatures.xml';
+  const listIdx = kept.findIndex(([k]) => k === listKey);
+  if (listIdx < 0) return null;
+  const oldXml = kept[listIdx][1].toString('utf8');
+  const maxId = remaining
+    .map(e => e.id)
+    .filter(id => /^s\d+$/.test(id))
+    .sort((a, b) => parseInt(a.slice(1), 10) - parseInt(b.slice(1), 10))
+    .pop() || 's0';
+  let newXml = oldXml.replace(
+    /\s*<ofd:Signature[^>]*Type="Sign"[^>]*\/>/g, '');
+  newXml = newXml.replace(
+    /<ofd:MaxSignId>[^<]*<\/ofd:MaxSignId>/,
+    `<ofd:MaxSignId>${maxId}</ofd:MaxSignId>`);
+  kept[listIdx] = [listKey, Buffer.from(newXml, 'utf8')];
+
+  const entries = kept.map(([name, data]) => ({ name, data }));
+  return { buf: zipStore(entries), remaining };
+}
+
 const browser = await launch({ width: 1440, height: 900, profileDir: freshProfile('closure'), port: 9583 });
 const page = await browser.newPage();
 const errs = [];
@@ -171,9 +286,12 @@ try {
     return btoa(s);
   })()`);
   const buf = Buffer.from(b64Data, 'base64');
-  const outPath = `${OUT}/verify-ofd-closure-sign.ofd`;
+  // 文件名带时间戳：.tmp/ 里上一轮的产物常被浏览器/预览器占用（Windows
+  // 会给 EBUSY），换个名字比去排查谁锁着更省事，也保留了历次产物可对比。
+  const STAMP = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const outPath = `${OUT}/verify-ofd-closure-${STAMP}.ofd`;
   writeFileSync(outPath, buf);
-  lines.push(`  · 产物 ${buf.length} bytes → .tmp/verify-ofd-closure-sign.ofd`);
+  lines.push(`  · 产物 ${buf.length} bytes → .tmp/verify-ofd-closure-${STAMP}.ofd`);
 
   const files = unzip(buf);
 
@@ -312,6 +430,98 @@ try {
       return 1;
     })()`);
     await sleep(300);
+  }
+
+  // ────────────────────────────────────────────────────────────
+  // I. 对外锚定（本轮新增）
+  //
+  // 保存后锚点必须立刻可读，且能描述「刚保存出去的那份字节」。
+  // 这是唯一能发现「封口签名被整条剥离」的手段 —— 签名无法自证存在。
+  // ────────────────────────────────────────────────────────────
+  lines.push('\n【I. 保存后导出锚点】');
+  const anchorJson = await page.eval(`(() => window.OFD_Plugin.GetSaveAnchor())()`);
+  let anchor = null;
+  try { anchor = JSON.parse(anchorJson); } catch { /* 下面会报 */ }
+  check('锚点可解析且无 error', anchor && !anchor.error,
+    anchor ? (anchor.error || 'ok') : anchorJson.slice(0, 120));
+  if (anchor && !anchor.error) {
+    check('sign_set_sm3 非空（64 hex）', /^[0-9a-f]{64}$/.test(anchor.sign_set_sm3 || ''),
+      anchor.sign_set_sm3);
+    check('package_sm3 非空（64 hex）', /^[0-9a-f]{64}$/.test(anchor.package_sm3 || ''),
+      anchor.package_sm3);
+    check('package_sm3 == 实际产物字节的 SM3',
+      sm3ok && anchor.package_sm3 === sm3(buf).toString('hex'),
+      sm3ok ? `${anchor.package_sm3?.slice(0, 16)}…` : '(node 无 sm3)');
+    check('sign_count == 签名条目数', anchor.sign_count === listEntries.length,
+      `${anchor.sign_count} vs ${listEntries.length}`);
+    check('closure_count >= 1', (anchor.closure_count || 0) >= 1, String(anchor.closure_count));
+    check('max_sign_id 与包内一致',
+      anchor.max_sign_id === (/<[^>]*MaxSignId>([^<]+)</.exec(listXml) || [])[1],
+      anchor.max_sign_id);
+
+    lines.push('\n【J. 锚点自比对（未改动应全过）】');
+    const selfCmp = await page.eval(
+      `(() => window.OFD_Plugin.VerifyAgainstAnchor(${JSON.stringify(anchorJson)}))()`);
+    check('未改动文件与锚点完全一致', selfCmp.ok === true,
+      `ok=${selfCmp.ok} mismatches=${(selfCmp.mismatches || []).join(',')}`);
+    check('无任何 mismatch', (selfCmp.mismatches || []).length === 0,
+      (selfCmp.mismatches || []).join(',') || 'none');
+
+    // ── 剥离封口后必须被锚点抓出来 ──
+    lines.push('\n【K. 剥离封口签名 → 锚点必须报警】');
+    // 手工删掉封口签名目录 + Signatures.xml 对应条目，重打包
+    const stripped = stripClosure(buf, files, listEntries);
+    if (!stripped) {
+      lines.push('  ! 无法构造剥离样本，跳过');
+    } else {
+      writeFileSync(`${OUT}/tamper-strip-closure.ofd`, stripped.buf);
+      lines.push(`  · 剥离样本 ${stripped.buf.length} bytes → .tmp/tamper-strip-closure.ofd`);
+      check('剥离后封口条目确实没了', !stripped.remaining.some(e => e.type === 'Sign'),
+        `剩余 ${stripped.remaining.length} 条，Type 均为 ${[...new Set(stripped.remaining.map(e => e.type))].join('/')}`);
+
+      // 载入剥离样本，用同一个锚点校验
+      const cmp = await page.eval(`(async () => {
+        const b64 = ${JSON.stringify(stripped.buf.toString('base64'))};
+        const bin = atob(b64);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        await window.__app.loadDocument(new File([arr], 'stripped.ofd', { type: 'application/ofd' }));
+        await new Promise(r => setTimeout(r, 2000));
+        return window.OFD_Plugin.VerifyAgainstAnchor(${JSON.stringify(anchorJson)});
+      })()`);
+      await sleep(500);
+      check('锚点比对失败（ok=false）', cmp.ok === false, `ok=${cmp.ok}`);
+      check('报出 sign_set_sm3 不符', (cmp.mismatches || []).includes('sign_set_sm3'),
+        (cmp.mismatches || []).join(','));
+      check('报出 closure_count 减少', (cmp.mismatches || []).includes('closure_count'),
+        (cmp.mismatches || []).join(','));
+
+      // ── 封口状态轻量查询也要认出「没封口」 ──
+      lines.push('\n【L. 轻量封口状态（GetClosureStatus）】');
+      const st = await page.eval(`(() => window.OFD_Plugin.GetClosureStatus())()`);
+      check('applicable=true（是 OFD）', st.applicable === true, JSON.stringify(st).slice(0, 100));
+      check('present=false（封口被剥离）', st.present === false, `present=${st.present}`);
+      check('note 提示缺少封口签名', /缺少封口签名|未封口|封口签名已被移除/.test(st.note || ''),
+        st.note);
+    }
+
+    // 恢复：重新载入正常产物，供后面 G 段（逐枚验收）使用
+    await page.eval(`(async () => {
+      const b64 = ${JSON.stringify(buf.toString('base64'))};
+      const bin = atob(b64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      await window.__app.loadDocument(new File([arr], 'restored.ofd', { type: 'application/ofd' }));
+      await new Promise(r => setTimeout(r, 2000));
+      return 1;
+    })()`);
+    await sleep(1200);
+
+    // 正常产物上的封口状态（供 G 段前的正向确认）
+    lines.push('\n【M. 正常产物的封口状态】');
+    const st2 = await page.eval(`(() => window.OFD_Plugin.GetClosureStatus())()`);
+    check('present=true', st2.present === true, `present=${st2.present}, note=${st2.note}`);
+    check('closure_sign_count>=1', (st2.closure_sign_count || 0) >= 1, String(st2.closure_sign_count));
   }
 
   lines.push('\n【H. 页面异常】');

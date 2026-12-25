@@ -73,6 +73,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 thread_local! {
     static ENGINE: RefCell<Option<WasmerEngine>> = RefCell::new(None);
+    /// 最近一次 OFD 保存产生的锚点（`save_to` → `get_save_anchor` 之间传递）
+    ///
+    /// 为什么不直接让 `save_to` 返回它：`OFD_Plugin.SaveTo` 的返回契约是
+    /// `"1"`（成功）/其他（失败），前端与第三方集成都按这个判。改返回值
+    /// 会破坏调用方。用一个「保存后立即可读」的侧信道，双方都不用改协议。
+    static SAVE_ANCHOR: RefCell<Option<crate::ofd_verify::OfdAnchor>> = RefCell::new(None);
 }
 
 /// 主引擎结构 — 包含所有子模块
@@ -497,10 +503,15 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
                 types::Algorithm::Sm2 => ses::SealAlgorithm::Sm2,
             };
             let before_len = engine.doc.state.raw_data.len();
-            match ofd_sign::seal_ofd_on_save(&engine.doc.state.raw_data, algorithm) {
-                Ok(sealed) => {
+            match ofd_sign::seal_ofd_on_save_with_anchor(&engine.doc.state.raw_data, algorithm) {
+                Ok((sealed, anchor)) => {
                     let after_len = sealed.len();
                     engine.doc.state.raw_data = sealed;
+                    // 锚点必须留到这一轮 `save_to` 的返回值之后才可读，
+                    // 业务侧（OpenSign）需要把它存到数据库/邮件/时间戳服务。
+                    // 存进 thread_local 而不是塞进返回值，是因为 `save_to`
+                    // 的返回契约是 `"1"`（OFD_Plugin 协议），不能改。
+                    SAVE_ANCHOR.with(|a| *a.borrow_mut() = Some(anchor));
                     web_sys::console::log_1(&format!(
                         "[save_to] OFD 封口签名完成, {} → {} bytes",
                         before_len, after_len
@@ -530,6 +541,124 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
 #[wasm_bindgen]
 pub async fn close_doc(flags: i32) {
     with_engine(|engine| engine.doc.close_doc(flags));
+}
+
+// ============================================================
+// 外部锚定（封口签名的最后一道防线）
+// ============================================================
+
+/// 取「最近一次保存」产生的锚点（JSON）
+///
+/// # 为什么需要这个东西
+///
+/// 封口签名有个无法自救的弱点：**它可以被整条剥离**。删掉
+/// `Signs/Sign_2/` 目录与 `Signatures.xml` 里对应的一行，剩下的签名全部
+/// 照常通过 —— 验签器看不出「这里曾经有过一条封口」。签名无法证明自己
+/// 存在过，只有文档之外的记录能。
+///
+/// 所以签发方必须在保存后把这份锚点**递到文档之外**（数据库 / 邮件 /
+/// 时间戳服务）。审计时用 `verify_against_anchor` 拿它比对当前文件，
+/// 一旦签名条目被删减就会露出来。
+///
+/// # 返回
+/// 成功返回锚点 JSON（字段见 `ofd_verify::OfdAnchor`）；
+/// 本次会话没保存过 OFD 则返回 `{"error": "..."}`。
+///
+/// # 业务侧该怎么用
+/// ```js
+/// await p.SaveTo(name, 'ofd', 0);
+/// const anchor = await p.GetSaveAnchor();   // 存数据库/邮件
+/// ```
+#[wasm_bindgen]
+pub fn get_save_anchor() -> String {
+    SAVE_ANCHOR.with(|a| match a.borrow().as_ref() {
+        Some(anchor) => anchor.to_json(),
+        None => serde_json::json!({
+            "error": "本次会话尚未保存过 OFD 文档，没有可用锚点"
+        })
+        .to_string(),
+    })
+}
+
+/// 用外部锚点校验**当前已加载**的文档
+///
+/// # 参数
+/// - `anchor_json`: 签发时 `get_save_anchor()` 拿到的 JSON 原文
+///
+/// # 返回
+/// `{ ok, mismatches:[...], note, actual:{...} }`
+///
+/// | `mismatches` 含 | 含义 |
+/// |---|---|
+/// | `sign_set_sm3` / `max_sign_id` | 签名条目被增删（**封口可能被剥离**） |
+/// | `closure_count` | 封口签名数量减少 |
+/// | `package_sm3` | 文件字节变了（另存/改内容） |
+///
+/// # 判定口径要注意的地方
+///
+/// `package_sm3` 对**合法重存**极其敏感 —— 任何工具另存一次（哪怕只改
+/// ZIP 里的时间戳）字节就变。它只适合回答「是不是我签发的那一份文件」，
+/// 日常审计应以 `sign_set_sm3` + `max_sign_id` 为主。
+#[wasm_bindgen]
+pub fn verify_against_anchor(anchor_json: &str) -> String {
+    let expected = crate::ofd_verify::OfdAnchor::from_json(anchor_json);
+    with_engine(|engine| {
+        if !matches!(engine.doc.state.doc_type, types::DocType::Ofd) {
+            return serde_json::json!({
+                "ok": false,
+                "mismatches": ["file"],
+                "note": "当前文档不是 OFD，锚定校验不适用",
+            })
+            .to_string();
+        }
+        let data = &engine.doc.state.raw_data;
+        if data.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "mismatches": ["file"],
+                "note": "文档字节为空，无法计算锚点",
+            })
+            .to_string();
+        }
+        crate::ofd_verify::verify_against_anchor(data, &expected).to_json()
+    })
+}
+
+/// 只查「有没有封口签名」（轻量，不验 SM2）
+///
+/// 给列表页/批量审计用：只想知道「保存后是否已封口」时，不必为此
+/// 跑一遍全包 SM3 + SM2（那在 wasm 里是几百毫秒级的开销）。
+#[wasm_bindgen]
+pub fn get_closure_status() -> String {
+    with_engine(|engine| {
+        if !matches!(engine.doc.state.doc_type, types::DocType::Ofd) {
+            return serde_json::json!({
+                "applicable": false,
+                "note": "仅 OFD 有封口签名概念",
+            })
+            .to_string();
+        }
+        let files = match crate::ofd_verify::unzip_package(&engine.doc.state.raw_data) {
+            Ok(f) => f,
+            Err(e) => {
+                return serde_json::json!({
+                    "applicable": true,
+                    "error": format!("包解析失败: {}", e),
+                })
+                .to_string()
+            }
+        };
+        let c = crate::ofd_verify::check_closure(&files);
+        serde_json::json!({
+            "applicable": true,
+            "present": c.present,
+            "id": c.id,
+            "total_signatures": c.total,
+            "closure_sign_count": c.sign_type_count,
+            "note": c.note,
+        })
+        .to_string()
+    })
 }
 
 /// 获取已签章数量

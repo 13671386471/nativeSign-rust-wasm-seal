@@ -1224,6 +1224,14 @@ impl DocumentEngine {
                 "refs_total": out.refs_total,
                 "refs_matched": out.refs_matched,
                 "sign_dir": sign_dir,
+                "closure_present": out.closure_present,
+                "closure_id": out.closure_id,
+                "closure_verify_ok": out.closure_verify_ok,
+                "closure_checked": out.closure_checked,
+                "closure_error": out.closure_error,
+                "closure_note": out.closure_note,
+                "total_signatures": out.total_signatures,
+                "closure_sign_count": out.closure_sign_count,
             })
             .to_string();
         }
@@ -1255,6 +1263,15 @@ impl DocumentEngine {
             "refs_total": out.refs_total,
             "refs_matched": out.refs_matched,
             "sign_dir": sign_dir,
+            // ── 封口签名检查（文档级，与本枚章是否有效是两件事）──
+            "closure_present": out.closure_present,
+            "closure_id": out.closure_id,
+            "closure_verify_ok": out.closure_verify_ok,
+            "closure_checked": out.closure_checked,
+            "closure_error": out.closure_error,
+            "closure_note": out.closure_note,
+            "total_signatures": out.total_signatures,
+            "closure_sign_count": out.closure_sign_count,
         })
         .to_string()
     }

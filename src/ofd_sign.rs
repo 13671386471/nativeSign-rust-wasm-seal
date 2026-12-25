@@ -842,6 +842,27 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
 /// - `data`: 已完成全部落章的 OFD 字节
 /// - `algorithm`: 签名算法（与落章保持一致，否则验签方拿到的证书对不上）
 pub fn seal_ofd_on_save(data: &[u8], algorithm: ses::SealAlgorithm) -> Result<Vec<u8>, String> {
+    seal_ofd_on_save_with_anchor(data, algorithm).map(|(bytes, _anchor)| bytes)
+}
+
+/// `seal_ofd_on_save` 的完整版：封口并**同时导出锚点**
+///
+/// # 为什么要一起返回
+///
+/// 锚点（`ofd_verify::OfdAnchor`）必须描述**封口之后**的那份字节。
+/// 若让调用方在 `seal_ofd_on_save` 返回后自己再算一遍，它得把整个 ZIP
+/// 重新解一次；更危险的是**时间窗**：万一中间有人把 `raw_data` 换了，
+/// 算出来的锚点就对不上真正保存出去的文件。一步返回能保证二者严格同源。
+///
+/// # 关于锚点的可信度
+///
+/// 锚点只是「一份描述」。它有用与否**完全取决于它被存到哪里** ——
+/// 存在同一个目录里等于没存。调用方必须把它递到业务侧不易被同时改写的
+/// 位置（数据库 / 邮件 / 时间戳服务）。
+pub fn seal_ofd_on_save_with_anchor(
+    data: &[u8],
+    algorithm: ses::SealAlgorithm,
+) -> Result<(Vec<u8>, crate::ofd_verify::OfdAnchor), String> {
     let (mut files, file_names) = unzip_to_map(data)?;
     let doc_root = find_doc_root(&files)?;
     let doc_xml_path = format!("{}/Document.xml", doc_root);
@@ -957,7 +978,32 @@ pub fn seal_ofd_on_save(data: &[u8], algorithm: ses::SealAlgorithm) -> Result<Ve
         files.insert("OFD.xml".to_string(), updated.into_bytes());
     }
 
-    pack_zip(&files, &file_names)
+    // 10. 打包，并**用打包后的最终字节**计算锚点
+    //
+    // 顺序不能反：锚点里的 `package_sm3` 是整包 ZIP 的摘要，必须在
+    // `pack_zip` 之后算。若在打包前算，得到的是内存里的「文件集合」状态，
+    // 与真正落盘的字节（含 ZIP 头、压缩方式、条目顺序）必然不同 ——
+    // 那种锚点永远比对不上。
+    let output = pack_zip(&files, &file_names)?;
+
+    // 用**打完包后重新解开的**内容算锚点，保证与外部审计时「拿这份字节
+    // 重新解包再算」得到完全一致的结果。
+    let anchor = match crate::ofd_verify::unzip_package(&output) {
+        Ok(verified_files) => crate::ofd_verify::anchor_from_files(&verified_files, &output),
+        Err(e) => {
+            // 锚点算不出来不该让保存失败 —— 文件本身是好的。但要明确告知，
+            // 否则业务侧会以为「保存成功且已锚定」，实际手里没有可比对的锚点。
+            let mut a = crate::ofd_verify::OfdAnchor {
+                version: 1,
+                error: format!("封口已完成，但锚点计算失败（无法重新解包）: {}", e),
+                ..Default::default()
+            };
+            a.package_sm3 = crate::crypto::sm3_hash_hex(&output);
+            a
+        }
+    };
+
+    Ok((output, anchor))
 }
 
 /// 解析 Document.xml 里的 `<Page ID BaseLoc>` 列表（按文档顺序）

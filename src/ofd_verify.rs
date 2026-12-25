@@ -35,6 +35,41 @@
 
 use crate::crypto;
 
+/// 把 OFD 的 ZIP 字节解成「路径 → 内容」
+///
+/// 与 `engine::unzip_all` / `ofd_sign::unzip_to_map` 同一口径：目录条目跳过，
+/// 单个坏条目跳过（后续 `Reference` 比对会把它记成「包内不存在」，
+/// 让错误落在具体文件上，而不是整次验签失败）。
+///
+/// 这里是本文件私有 —— 封口检查与锚点计算都需要，不想为了它把
+/// engine 的实现 `pub(crate)` 化，那会让依赖方向变乱。
+pub(crate) fn unzip_package(
+    data: &[u8],
+) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    use std::io::{Cursor, Read};
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(data.to_vec()))
+        .map_err(|e| format!("ZIP 解压失败: {}", e))?;
+    let mut out: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = entry.name().to_string();
+        if name.ends_with('/') {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        out.insert(name, buf);
+    }
+    Ok(out)
+}
+
 /// SM3 摘要算法 OID（`References@CheckMethod` 用）
 const OID_SM3: &str = "1.2.156.10197.1.401";
 
@@ -541,6 +576,51 @@ pub struct OfdVerifyOutcome {
     /// 摘要明细，便于前端列「哪些文件被改过」
     pub refs_total: usize,
     pub refs_matched: usize,
+
+    // ── 封口签名（`Type="Sign"`）检查 ──────────────────────────
+    //
+    // 这一组字段回答的是**文档级**问题：「保存后的最终状态有没有被固定住」，
+    // 与上面那些「这一枚章的签名是否有效」是两件事。
+    /// `MaxSignId` 指向的那条签名是不是 `Type="Sign"`（封口签名）
+    pub closure_present: bool,
+    /// 封口签名的 `ID`（如 `s2`），没有则空
+    pub closure_id: String,
+    /// **重新完整验一遍封口签名**的结果 —— 它才是全包保护
+    ///
+    /// 落章签名的 `References` 按 `GB/T 33190` 18.1 排除了三类文件，
+    /// 「挪章 / 塞影子章」这类篡改只在封口签名里查得出，所以这个字段不能省。
+    pub closure_verify_ok: bool,
+    /// 封口签名是否真做了校验（没有封口时为 false，避免「没算却报 ok」）
+    pub closure_checked: bool,
+    /// 封口签名校验失败的首个原因
+    pub closure_error: String,
+    /// 包内签名条目总数（`Signatures.xml` 里 `<Signature>` 的条数）
+    pub total_signatures: usize,
+    /// 其中 `Type="Sign"` 的条数（正常情况下应为 1，重复保存会有多条）
+    pub closure_sign_count: usize,
+    /// 给用户看的封口状态文案（空串表示无需提示）
+    pub closure_note: String,
+}
+
+/// 封口签名检查结果（`check_closure` 的返回）
+///
+/// 单独抽出来是因为它既能被 `verify_ofd_signature` 用，也要能被
+/// 「只想知道有没有封口」的轻量调用（如列表页）直接用 —— 后者不希望
+/// 为此跑一遍全包 SM3 + SM2。
+#[derive(Debug, Clone, Default)]
+pub struct ClosureCheck {
+    /// `MaxSignId` 那条是不是 `Type="Sign"`
+    pub present: bool,
+    /// 封口签名条目的 `ID`
+    pub id: String,
+    /// 封口签名的目录（如 `Doc_0/Signs/Sign_2`）
+    pub dir: String,
+    /// 包内签名条目总数
+    pub total: usize,
+    /// 其中 `Type="Sign"` 的条数
+    pub sign_type_count: usize,
+    /// 文档级说明文案（空串表示无需提示）
+    pub note: String,
 }
 
 /// 对一个 OFD 包做完整性验签
@@ -554,6 +634,63 @@ pub struct OfdVerifyOutcome {
 /// 验签结果。`digest_ok` 与 `signature_ok` 分开报，
 /// 因为「内容被改」和「签名值伪造」是两类不同的问题。
 pub fn verify_ofd_signature(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+    sign_dir: &str,
+) -> OfdVerifyOutcome {
+    // 单条签名的密码学校验（摘要 / SM2 / 证书）走内部实现，不带封口检查
+    let mut out = verify_one(files, sign_dir);
+
+    // ── 叠加文档级的封口检查 ──────────────────────────────
+    //
+    // 为什么必须放在这里而不是调用方：调用方是「右键某枚章 → 验签」，
+    // 它天然只看到那一枚章。而「保存后有没有被改」是文档级问题，
+    // 不挂在任何一枚章上。放在这里能让所有调用方自动拿到，不必各写一遍。
+    let c = check_closure(files);
+    out.closure_present = c.present;
+    out.closure_id = c.id.clone();
+    out.total_signatures = c.total;
+    out.closure_sign_count = c.sign_type_count;
+    out.closure_note = c.note.clone();
+
+    if c.present && !c.dir.is_empty() {
+        // ## 封口签名要真验，不能只看 `Type`
+        //
+        // `Type="Sign"` 只是 `Signatures.xml` 里的一个字符串，改它不值一分钱。
+        // 真正有价值的信息是：**这条封口签名本身还过不过**。它覆盖全包，
+        // 所以「改 `Annotation.xml` 挪章」这类落章签名查不出的篡改，
+        // 只在这里才会暴露成「某个文件摘要不符」。
+        //
+        // 若当前验的就是封口那条，直接复用上面已经算过的结果，不重复跑 SM2。
+        if c.dir == sign_dir {
+            out.closure_checked = out.digest_checked || out.signature_checked;
+            out.closure_verify_ok = out.digest_ok && out.signature_ok;
+            out.closure_error = out.error.clone();
+        } else {
+            let co = verify_one(files, &c.dir);
+            out.closure_checked = co.digest_checked || co.signature_checked;
+            out.closure_verify_ok = co.digest_ok && co.signature_ok;
+            out.closure_error = co.error.clone();
+            if !out.closure_verify_ok {
+                out.closure_note = format!(
+                    "封口签名校验失败：{}。保存后的内容已被改动（或封口产物损坏）。",
+                    if co.error.is_empty() {
+                        "摘要或签名不符".to_string()
+                    } else {
+                        co.error.clone()
+                    }
+                );
+            }
+        }
+    }
+
+    out
+}
+
+/// 单条签名的完整校验（不含封口检查）
+///
+/// 抽出来是为了避免 `verify_ofd_signature` 检查封口时递归调用自己 ——
+/// 那会因为「封口本身也要检查封口」而无限展开。
+fn verify_one(
     files: &std::collections::HashMap<String, Vec<u8>>,
     sign_dir: &str,
 ) -> OfdVerifyOutcome {
@@ -948,6 +1085,445 @@ pub fn list_visual_sign_dirs(
                 .unwrap_or(false)
         })
         .collect()
+}
+
+// ============================================================
+// 封口签名检查（文档级，与「某枚章是否有效」是两件事）
+// ============================================================
+
+/// 读 `Signatures.xml` 得到全部签名条目 `(ID, Type, 目录)`
+///
+/// # 为什么不复用 `list_sign_dirs`
+///
+/// 那个函数只回 `(id, dir)`，是为「第 i 枚章 ↔ 第 i 个签名目录」对齐服务的。
+/// 判断封口必须看 `Type` —— 靠「目录里有没有 `Seal.esl`」猜是错的：
+/// 那是实现细节，`GB/T 33190-2016` 表66 里 `Type` 才是唯一权威。
+///
+/// `Type` 缺省时按标准填 `Seal`（表66 说明 `Type` 可选、默认 `Seal`），
+/// 这与 `ofd_sign::parse_signatures_list` 的口径保持一致。
+pub fn list_sign_entries(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let (_path, bytes) = match files.iter().find(|(k, _)| k.ends_with("Signatures.xml")) {
+        Some(v) => v,
+        None => return out,
+    };
+    let xml = String::from_utf8_lossy(bytes).to_string();
+    let mut pos = 0usize;
+    while let Some(p) = xml[pos..].find('<') {
+        let lt = pos + p;
+        if xml[lt..].starts_with("<!--") {
+            match xml[lt..].find("-->") {
+                Some(e) => {
+                    pos = lt + e + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let gt = match xml[lt..].find('>') {
+            Some(q) => lt + q,
+            None => break,
+        };
+        let tag = &xml[lt..=gt];
+        if !tag.starts_with("</") {
+            let name_end = tag[1..]
+                .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .map(|q| lt + 1 + q)
+                .unwrap_or(lt + 1);
+            let local = xml[lt + 1..name_end].rsplit(':').next().unwrap_or("");
+            // 只看带 `BaseLoc` 的 `<Signature>`，排除 `<Signatures>` /
+            // `<SignatureMethod>` / `<SignatureDateTime>` 等同前缀标签
+            if local == "Signature" && tag.contains("BaseLoc") {
+                if let (Some(id), Some(base)) =
+                    (extract_attr(tag, "ID"), extract_attr(tag, "BaseLoc"))
+                {
+                    let dir = base
+                        .trim_start_matches('/')
+                        .rsplit_once('/')
+                        .map(|(d, _)| d.to_string())
+                        .unwrap_or_else(|| base.trim_start_matches('/').to_string());
+                    let ty = extract_attr(tag, "Type")
+                        .filter(|t| t == "Seal" || t == "Sign")
+                        .unwrap_or_else(|| "Seal".to_string());
+                    // 同 ID 只留一条（幂等重签后列表里可能有重复）
+                    if !out.iter().any(|(i, _, _)| *i == id) {
+                        out.push((id, ty, dir));
+                    }
+                }
+            }
+        }
+        pos = gt + 1;
+    }
+    out
+}
+
+/// 读 `Signatures.xml` 的 `<MaxSignId>`（如 `s2`），读不到返回空串
+fn read_max_sign_id(files: &std::collections::HashMap<String, Vec<u8>>) -> String {
+    let (_p, bytes) = match files.iter().find(|(k, _)| k.ends_with("Signatures.xml")) {
+        Some(v) => v,
+        None => return String::new(),
+    };
+    let xml = String::from_utf8_lossy(bytes).to_string();
+    let open = match xml.find("MaxSignId>") {
+        Some(i) => i + "MaxSignId>".len(),
+        None => return String::new(),
+    };
+    let rest = &xml[open..];
+    match rest.find('<') {
+        Some(e) => rest[..e].trim().to_string(),
+        None => String::new(),
+    }
+}
+
+/// 检查包内是否存在**末位封口签名**（`Type="Sign"`）
+///
+/// # 判据为什么用 `MaxSignId` 而不是「列表最后一条」
+///
+/// 一份发出去的文件 `Signatures.xml` 是别人可以改的，列表顺序更是随手可调。
+/// 重写这个文件的人只要把封口条目挪到中间、在末尾补一条假条目，就能让
+/// 「取末位」的检查失效。而 `MaxSignId` 是标准（表66）规定用来分配下一个
+/// 签名 ID 的字段，任何按标准写签名的一方**必须**让它指向已用的最大 ID ——
+/// 篡改者改它就等于给自己制造 ID 冲突，改的动机和成本都更高。
+///
+/// 这只是「抬高伪造门槛」，不是「不可伪造」。真要防剥离必须靠外部锚定
+/// （`compute_anchor` + `verify_against_anchor`）—— 签名无法自证存在。
+///
+/// # 不做的事
+///
+/// 这里**只判定存在性与类型，不做验签**。验签由调用方决定是否补跑
+/// （`verify_ofd_signature` 内部会跑），避免轻量调用被 SM2 拖慢。
+pub fn check_closure(files: &std::collections::HashMap<String, Vec<u8>>) -> ClosureCheck {
+    let entries = list_sign_entries(files);
+    let max_id = read_max_sign_id(files);
+    let sign_type_count = entries.iter().filter(|(_, t, _)| t == "Sign").count();
+
+    let mut c = ClosureCheck {
+        total: entries.len(),
+        sign_type_count,
+        ..Default::default()
+    };
+
+    // 优先按 `MaxSignId` 定位；字段缺失时退化为列表末位（老产物兼容）
+    let target = entries
+        .iter()
+        .find(|(id, _, _)| !max_id.is_empty() && *id == max_id)
+        .or_else(|| entries.last());
+
+    if let Some((id, ty, dir)) = target {
+        c.id = id.clone();
+        c.dir = dir.clone();
+        c.present = ty == "Sign";
+    }
+
+    c.note = if c.total == 0 {
+        // 一条签名都没有：不是「缺封口」，是「完全没签」。上面的验签流程
+        // 会报「包内未找到签名」，这里不重复唠叨。
+        String::new()
+    } else if c.present {
+        if c.sign_type_count > 1 {
+            format!(
+                "已封口（{} 为准；包内共 {} 条封口签名，由多次保存产生）。",
+                c.id, c.sign_type_count
+            )
+        } else {
+            format!("已封口（{}），保存后的全部内容已纳入签名保护。", c.id)
+        }
+    } else if c.sign_type_count > 0 {
+        // 封口之后又落了章 —— 要么是合法追加后忘了保存，要么是被人塞了章
+        format!(
+            "末位不是封口签名（最新一条为 {}，Type=\"Seal\"）：包内虽有 {} 条封口签名，\
+             但其后又追加了新签名。若这些章是合法追加的，请重新保存以重新封口。",
+            if c.id.is_empty() { "?" } else { &c.id },
+            c.sign_type_count
+        )
+    } else {
+        format!(
+            "缺少封口签名：包内有 {} 条签名，均为落章签名（Type=\"Seal\"）。\
+             保存时未封口，或封口签名已被移除 —— 无法确认保存后的最终状态。",
+            c.total
+        )
+    };
+
+    c
+}
+
+// ============================================================
+// 外部锚定
+// ============================================================
+
+/// 签发锚点 —— 保存时导出、审计时比对
+///
+/// # 为什么需要「文档之外」的这一份记录
+///
+/// 封口签名有一个无法自救的弱点：**它可以被整条剥离**。删掉
+/// `Signs/Sign_2/` 目录与 `Signatures.xml` 里对应的一行，剩下的签名全部
+/// 照常通过 —— 系统看不出「这里曾经有过一条封口」。签名无法证明自己存在过，
+/// 只有文档之外的记录能。
+///
+/// # 三个指纹的分工
+///
+/// | 字段 | 算法 | 主要防什么 |
+/// |---|---|---|
+/// | `sign_set_sm3` | `SM3`(按 ID 排序的 `id\ttype\tbaseloc\n` 拼接) | **删条目**（剥离封口）、重排列表 |
+/// | `package_sm3` | `SM3`(整包 ZIP 字节) | 整包被替换、内容被改 |
+/// | `max_sign_id` / `sign_count` | 直接读 | 人眼快速核对 |
+///
+/// ⚠️ `package_sm3` 对**合法重存极其敏感**：任何工具另存一次（哪怕只改
+/// ZIP 里的时间戳）字节就变。它只适合回答「是不是我签发的那一份文件」，
+/// 日常审计应以 `sign_set_sm3` + `max_sign_id` 为主。
+///
+/// ⚠️ 更根本的限制：**锚点本身的可信度完全取决于它存在哪里**。存在同一个
+/// 目录里的 `.txt` 等于没存。必须落到业务侧不易同时被改写的地方
+/// （数据库、邮件、时间戳服务、第三方存证）。
+#[derive(Debug, Clone, Default)]
+pub struct OfdAnchor {
+    /// 锚点格式版本（后续加字段时便于兼容判断）
+    pub version: u32,
+    /// 签名条目集合的 SM3（hex）
+    pub sign_set_sm3: String,
+    /// 整包 ZIP 字节的 SM3（hex）
+    pub package_sm3: String,
+    /// `Signatures.xml` 的 `<MaxSignId>`
+    pub max_sign_id: String,
+    /// 签名条目条数
+    pub sign_count: usize,
+    /// 其中 `Type="Sign"` 的条数
+    pub closure_count: usize,
+    /// 封口签名 ID（空串表示保存时没有封口）
+    pub closure_id: String,
+    /// 锚点生成时间（`YYYY-MM-DD HH:MM:SS`）
+    pub created_at: String,
+    /// 生成失败原因（空串表示正常）
+    pub error: String,
+}
+
+/// 计算整包锚点
+///
+/// # 签名集合指纹为什么不用「整包 SM3」代替
+///
+/// 因为两者防的是不同的事：整包 SM3 一改内容就变，是「文件是不是原件」；
+/// 签名集合 SM3 只随签名条目增减变化，是「签名有没有被拿掉」。拿掉封口时
+/// 整包 SM3 也会变，但它同时会因为「合法另存」而变，无法区分是哪种。
+/// 两个一起看才能定性：`sign_set_sm3` 变了 ⇒ 签名条目被动过。
+pub fn compute_anchor(data: &[u8]) -> OfdAnchor {
+    let files = match unzip_package(data) {
+        Ok(f) => f,
+        Err(e) => {
+            return OfdAnchor {
+                version: 1,
+                error: format!("OFD 包解析失败: {}", e),
+                ..Default::default()
+            }
+        }
+    };
+    anchor_from_files(&files, data)
+}
+
+/// 用**已经解好的**包内容计算锚点
+///
+/// 供保存路径复用：`seal_ofd_on_save_with_anchor` 手里本来就有 `files`，
+/// 没必要为了算锚点再把它重新解一遍（OFD 包含嵌入字体时可不小）。
+pub fn anchor_from_files(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+    data: &[u8],
+) -> OfdAnchor {
+    let mut a = OfdAnchor {
+        version: 1,
+        ..Default::default()
+    };
+
+    a.package_sm3 = hex::encode(crypto::sm3_hash(data));
+    let t = crate::ses::current_time_tuple();
+    a.created_at = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.0, t.1, t.2, t.3, t.4, t.5
+    );
+
+    let mut entries = list_sign_entries(&files);
+    a.sign_count = entries.len();
+    a.max_sign_id = read_max_sign_id(&files);
+    a.closure_count = entries.iter().filter(|(_, t, _)| t == "Sign").count();
+    a.closure_id = entries
+        .iter()
+        .filter(|(_, t, _)| t == "Sign")
+        .map(|(id, _, _)| id.clone())
+        .last()
+        .unwrap_or_default();
+
+    // 排序后再拼，顺序差异不该影响指纹（否则「重排列表」会被当成合法）
+    entries.sort_by(|x, y| x.0.cmp(&y.0));
+    let mut buf = String::new();
+    for (id, ty, dir) in &entries {
+        buf.push_str(id);
+        buf.push('\t');
+        buf.push_str(ty);
+        buf.push('\t');
+        buf.push_str(dir);
+        buf.push('\n');
+    }
+    a.sign_set_sm3 = hex::encode(crypto::sm3_hash(buf.as_bytes()));
+    a
+}
+
+/// 与外部锚点比对的结果
+#[derive(Debug, Clone, Default)]
+pub struct AnchorCompare {
+    /// 全部一致
+    pub ok: bool,
+    /// 不一致的字段名（空表示全过）
+    pub mismatches: Vec<String>,
+    /// 当前文件的实际锚点（便于人工核对）
+    pub actual: OfdAnchor,
+    /// 说明文案
+    pub note: String,
+}
+
+/// 用外部锚点校验当前文件
+///
+/// # 判定口径
+///
+/// - `sign_set_sm3` 不一致 ⇒ **签名条目被增删**（最严重，优先报）
+/// - `max_sign_id` 不一致 ⇒ 同样指向「签名条目被增删」
+/// - `package_sm3` 不一致但前两项一致 ⇒ 内容或打包方式变了，
+///   需要结合业务判断「是不是同一份文件」，不必然等于被篡改
+/// - `closure_count` 变少 ⇒ 封口签名被剥离
+pub fn verify_against_anchor(data: &[u8], expected: &OfdAnchor) -> AnchorCompare {
+    let actual = compute_anchor(data);
+    let mut c = AnchorCompare {
+        actual: actual.clone(),
+        ..Default::default()
+    };
+
+    if !expected.error.is_empty() {
+        c.note = format!("外部锚点本身无效: {}", expected.error);
+        c.mismatches.push("anchor".to_string());
+        return c;
+    }
+    if !actual.error.is_empty() {
+        c.note = format!("当前文件无法计算锚点: {}", actual.error);
+        c.mismatches.push("file".to_string());
+        return c;
+    }
+
+    if !expected.sign_set_sm3.is_empty() && expected.sign_set_sm3 != actual.sign_set_sm3 {
+        c.mismatches.push("sign_set_sm3".to_string());
+    }
+    if !expected.max_sign_id.is_empty() && expected.max_sign_id != actual.max_sign_id {
+        c.mismatches.push("max_sign_id".to_string());
+    }
+    if actual.closure_count < expected.closure_count {
+        c.mismatches.push("closure_count".to_string());
+    }
+    if !expected.package_sm3.is_empty() && expected.package_sm3 != actual.package_sm3 {
+        c.mismatches.push("package_sm3".to_string());
+    }
+
+    c.ok = c.mismatches.is_empty();
+    c.note = if c.ok {
+        "与外部锚点完全一致：签名条目未增删，文件字节与签发时相同。".to_string()
+    } else if c.mismatches.iter().any(|m| m == "sign_set_sm3" || m == "max_sign_id")
+    {
+        format!(
+            "签名条目与外部锚点不一致（当前 {} 条 / 锚点 {} 条）—— \
+             签名列表被增删过，可能存在封口签名被剥离。",
+            actual.sign_count, expected.sign_count
+        )
+    } else if c.mismatches.iter().any(|m| m == "closure_count") {
+        format!(
+            "封口签名数量减少（当前 {} 条 / 锚点 {} 条）—— 封口签名已被移除。",
+            actual.closure_count, expected.closure_count
+        )
+    } else {
+        "签名条目一致，但文件字节与锚点不同（可能被工具另存或内容有改动）。".to_string()
+    };
+    c
+}
+
+// ------------------------------------------------------------
+// 锚点的 JSON 往返
+//
+// 锚点要离开 wasm 递到业务侧（存数据库/邮件），必须能序列化；
+// 审计时业务侧再把那份 JSON 递回来比对。用手写映射而不加 `serde` 派生，
+// 是因为本 crate 只有 `serde_json`（`serde` 的 derive 特性没开），
+// 而且字段就这几个，手写反而能保证**未知字段不导致解析失败**。
+// ------------------------------------------------------------
+
+impl OfdAnchor {
+    /// 序列化成 JSON（供 `save_to` 之后导出给业务侧保存）
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "version": self.version,
+            "sign_set_sm3": self.sign_set_sm3,
+            "package_sm3": self.package_sm3,
+            "max_sign_id": self.max_sign_id,
+            "sign_count": self.sign_count,
+            "closure_count": self.closure_count,
+            "closure_id": self.closure_id,
+            "created_at": self.created_at,
+            "error": self.error,
+        })
+        .to_string()
+    }
+
+    /// 从外部递回的 JSON 还原
+    ///
+    /// 宽容解析：认不得的字段忽略，缺字段给默认值。宁可让比对阶段报
+    /// 「字段为空，跳过该项」，也不要因为业务侧多存了一个字段就整次失败。
+    pub fn from_json(s: &str) -> OfdAnchor {
+        let v: serde_json::Value = match serde_json::from_str(s) {
+            Ok(v) => v,
+            Err(e) => {
+                return OfdAnchor {
+                    error: format!("锚点 JSON 解析失败: {}", e),
+                    ..Default::default()
+                }
+            }
+        };
+        let gs = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let gu = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        OfdAnchor {
+            version: gu("version") as u32,
+            sign_set_sm3: gs("sign_set_sm3"),
+            package_sm3: gs("package_sm3"),
+            max_sign_id: gs("max_sign_id"),
+            sign_count: gu("sign_count"),
+            closure_count: gu("closure_count"),
+            closure_id: gs("closure_id"),
+            created_at: gs("created_at"),
+            error: gs("error"),
+        }
+    }
+}
+
+impl AnchorCompare {
+    /// 序列化成 JSON（供 `verify_against_anchor` 返回给前端）
+    pub fn to_json(&self) -> String {
+        let a = &self.actual;
+        serde_json::json!({
+            "ok": self.ok,
+            "mismatches": self.mismatches,
+            "note": self.note,
+            "actual": {
+                "version": a.version,
+                "sign_set_sm3": a.sign_set_sm3,
+                "package_sm3": a.package_sm3,
+                "max_sign_id": a.max_sign_id,
+                "sign_count": a.sign_count,
+                "closure_count": a.closure_count,
+                "closure_id": a.closure_id,
+                "created_at": a.created_at,
+                "error": a.error,
+            }
+        })
+        .to_string()
+    }
 }
 
 #[cfg(test)]
