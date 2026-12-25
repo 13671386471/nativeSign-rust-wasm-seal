@@ -308,19 +308,22 @@ fn rewrite_xmlns_values(xml: &str) -> Option<String> {
     if changed { Some(out) } else { None }
 }
 
-/// 嵌入签章到 OFD 文档
-pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, String> {
-    if seals.is_empty() {
-        return Ok(data.to_vec());
-    }
-
-    // 1. 读取 ZIP 中的现有文件
+/// 解包 OFD（ZIP）到「路径 → 字节」映射
+///
+/// 返回 `(files, file_names)`：`file_names` 是**原始条目顺序**，
+/// 重新打包时按它写，保证产物条目顺序与原文件一致（便于比对与调试）。
+///
+/// ⚠️ 只保留原始顺序，**不要**用来判断「哪些是新条目」—— 那是写入前
+/// 键集合的差集活儿（见 `pack_zip`）。
+fn unzip_to_map(
+    data: &[u8],
+) -> Result<(std::collections::HashMap<String, Vec<u8>>, Vec<String>), String> {
     let cursor = std::io::Cursor::new(data.to_vec());
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| format!("OFD ZIP解析失败: {}", e))?;
 
-    // 收集所有文件内容
-    let mut files: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let mut files: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
     let mut file_names: Vec<String> = Vec::new();
 
     for i in 0..archive.len() {
@@ -331,6 +334,94 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
         file_names.push(name.clone());
         files.insert(name, content);
     }
+    Ok((files, file_names))
+}
+
+/// 把「路径 → 字节」映射重新打包成 OFD（ZIP）
+///
+/// ## 新条目判定必须用「写入前键集合」的差集
+///
+/// 不能用 `file_names.contains()` —— 那是**原始**条目列表，新加的签章文件
+/// 永远不在里面。历史 Bug：判空逻辑反了，新写的 `Sign_N/*` 全部漏进 ZIP，
+/// 包里文件都生成了却一个都没落盘，验签时「找不到签名」。
+fn pack_zip(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+    file_names: &[String],
+) -> Result<Vec<u8>, String> {
+    let original_names: std::collections::HashSet<String> =
+        file_names.iter().cloned().collect();
+    let mut new_names: Vec<String> = files
+        .keys()
+        .filter(|k| !original_names.contains(*k))
+        .cloned()
+        .collect();
+    new_names.sort(); // 输出顺序稳定，便于比对与调试
+
+    let mut output = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut output));
+        let options = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        // 写入所有原有文件（保持原始顺序，内容按 files 里的最新值 = 可能已被改写）
+        for name in file_names {
+            if let Some(content) = files.get(name) {
+                writer.start_file(name.as_str(), options).map_err(|e| format!("ZIP写入失败: {}", e))?;
+                writer.write_all(content).map_err(|e| format!("ZIP写入失败: {}", e))?;
+            }
+        }
+
+        // 写入新增的签章文件
+        for name in &new_names {
+            if let Some(content) = files.get(name) {
+                writer.start_file(name.as_str(), options).map_err(|e| format!("ZIP写入失败: {}", e))?;
+                writer.write_all(content).map_err(|e| format!("ZIP写入失败: {}", e))?;
+            }
+        }
+
+        writer.finish().map_err(|e| format!("ZIP打包失败: {}", e))?;
+    }
+
+    Ok(output)
+}
+
+/// 下一个可用的 `Sign_N` 编号（`N` = 包内已有最大编号 + 1）
+///
+/// ## 为什么不能从 0 数
+///
+/// 本项目「落一枚章嵌一次」，每次嵌入都是**独立调用**。若用
+/// `seals.iter().enumerate()` 的下标当编号，永远从 0 开始 → 第二枚章又写
+/// `Sign_0/`，把第一枚的签名目录整个覆盖。现象是页面上明明 3 枚章，
+/// 包里只有 1 个签名目录、`Signatures.xml` 只登记 1 条。
+fn next_sign_index(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+    doc_root: &str,
+) -> usize {
+    let prefix = format!("{}/Signs/Sign_", doc_root);
+    let mut max_n: Option<usize> = None;
+    for name in files.keys() {
+        if let Some(rest) = name.strip_prefix(&prefix) {
+            // rest 形如 `0/Signature.xml` 或 `0/Seal.esl`
+            let n_str = rest.split('/').next().unwrap_or("");
+            if let Ok(n) = n_str.parse::<usize>() {
+                max_n = Some(match max_n {
+                    Some(m) => m.max(n),
+                    None => n,
+                });
+            }
+        }
+    }
+    max_n.map(|n| n + 1).unwrap_or(0)
+}
+
+/// 嵌入签章到 OFD 文档
+pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, String> {
+    if seals.is_empty() {
+        return Ok(data.to_vec());
+    }
+
+    // 1. 读取 ZIP 中的现有文件
+    let (mut files, file_names) = unzip_to_map(data)?;
 
     // 1b. 【时序关键】把包内所有 XML 的命名空间统一成标准值
     //
@@ -393,7 +484,7 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
     // 签名从列表里抹掉 —— 包里 `Sign_0/` 的文件还在，但列表里没它，
     // 阅读器枚举签名时看不到，等于白签。已由 `verify-ofd-multi-seal.mjs` 守住。
     let existing_list_path = format!("{}/Signs/Signatures.xml", doc_root);
-    let mut sign_entries: Vec<(String, String)> = files
+    let mut sign_entries: Vec<SignListEntry> = files
         .get(&existing_list_path)
         .map(|bytes| parse_signatures_list(&String::from_utf8_lossy(bytes)))
         .unwrap_or_default();
@@ -467,23 +558,7 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
     //
     // 正确做法：扫一遍包里所有 `{doc_root}/Signs/Sign_<n>/` 目录，
     // 取最大 n + 1 作为本次起始编号。
-    let base_idx = {
-        let prefix = format!("{}/Signs/Sign_", doc_root);
-        let mut max_n: Option<usize> = None;
-        for name in files.keys() {
-            if let Some(rest) = name.strip_prefix(&prefix) {
-                // rest 形如 `0/Signature.xml` 或 `0/Seal.esl`
-                let n_str = rest.split('/').next().unwrap_or("");
-                if let Ok(n) = n_str.parse::<usize>() {
-                    max_n = Some(match max_n {
-                        Some(m) => m.max(n),
-                        None => n,
-                    });
-                }
-            }
-        }
-        max_n.map(|n| n + 1).unwrap_or(0)
-    };
+    let base_idx = next_sign_index(&files, &doc_root);
 
     for (offset, seal) in seals.iter().enumerate() {
         let idx = base_idx + offset;
@@ -666,15 +741,17 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
         let sign_xml = build_sign_xml(
             &doc_root,
             &meta.sign_dir,
-            &meta.page_xml_path,
-            meta.page_id,
-            annot_id,
-            meta.seal,
-            &doc_xml_hash,
-            &meta.page_hash,
-            &extra_refs,
-            &ses_params,
             &sign_id,
+            SIGN_TYPE_SEAL,
+            &doc_xml_hash,
+            Some((&meta.page_xml_path, &meta.page_hash)),
+            &extra_refs,
+            Some(StampSpec {
+                seal: meta.seal,
+                page_id: meta.page_id,
+                annot_id,
+            }),
+            &ses_params,
         );
         let sign_xml_bytes = sign_xml.as_bytes();
 
@@ -694,9 +771,13 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
         // 3k-3. 保存 Signature.xml
         files.insert(sign_file_path.clone(), sign_xml_bytes.to_vec());
 
-        // 记录「签名 ID + 包内绝对路径」，供生成 Signatures.xml 用。
+        // 记录签名条目，供生成 Signatures.xml 用。
         // 注意 `sign_id` 必须与上面写进 `Signature.xml@ID` 的**完全相同**。
-        sign_entries.push((sign_id.clone(), format!("/{}", sign_file_path)));
+        sign_entries.push(SignListEntry {
+            id: sign_id.clone(),
+            sign_type: SIGN_TYPE_SEAL.to_string(),
+            base_loc: format!("/{}", sign_file_path),
+        });
     }
 
     // 3l. 写签名列表文件 `Signs/Signatures.xml`（GB/T 33190-2016 第 18.1 章）
@@ -729,44 +810,154 @@ pub fn embed_seals_to_ofd(data: &[u8], seals: &[PlacedSeal]) -> Result<Vec<u8>, 
     }
 
     // 5. 重新打包 ZIP
-    //
-    // 用「写入前的键集合」做差集来决定追加哪些新条目 —— 不能用 file_names.contains()：
-    // 那是**原始**条目列表，新加的签章文件永远不在里面，判空反了就会漏写。
-    let original_names: std::collections::HashSet<String> =
-        file_names.iter().cloned().collect();
-    let mut new_names: Vec<String> = files
-        .keys()
-        .filter(|k| !original_names.contains(*k))
-        .cloned()
-        .collect();
-    new_names.sort(); // 输出顺序稳定，便于比对与调试
-
-    let mut output = Vec::new();
-    {
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut output));
-        let options = zip::write::FileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-
-        // 写入所有原有文件（保持原始顺序，内容按 files 里的最新值 = 可能已被改写）
-        for name in &file_names {
-            if let Some(content) = files.get(name) {
-                writer.start_file(name.as_str(), options).map_err(|e| format!("ZIP写入失败: {}", e))?;
-                writer.write_all(content).map_err(|e| format!("ZIP写入失败: {}", e))?;
-            }
-        }
-
-        // 写入新增的签章文件
-        for name in &new_names {
-            if let Some(content) = files.get(name) {
-                writer.start_file(name.as_str(), options).map_err(|e| format!("ZIP写入失败: {}", e))?;
-                writer.write_all(content).map_err(|e| format!("ZIP写入失败: {}", e))?;
-            }
-        }
-
-        writer.finish().map_err(|e| format!("ZIP打包失败: {}", e))?;
-    }
+    let output = pack_zip(&files, &file_names)?;
 
     Ok(output)
+}
+
+/// 保存时给 OFD 追加一条**封口签名**（`Type="Sign"`，无视觉外观）
+///
+/// # 为什么需要封口
+///
+/// 落章时为了「允许后续继续加签」，`References` 刻意**排除**了三类文件
+/// （`Annotations.xml` / `Pages/**/Annotation.xml` / `DocumentRes.xml`，
+/// 见 `is_always_appended_by_later_seals`）。这是 `GB/T 33190-2016` 18.1 授权的做法，
+/// 代价是「把章挪个位置」这类篡改查不出来。
+///
+/// 封口签名就是补上这个缺口：保存时对**全包**做一次签名，此时文档不会再变，
+/// 所以可以放心把这些文件全签进去。效果是：
+///
+/// | | 落章签名（`Seal`） | 封口签名（`Sign`） |
+/// |---|---|---|
+/// | 保护范围 | 排除「后续必追加」的三类 | **全包**（除签名自身产物） |
+/// | 视觉外观 | 有 `StampAnnot` + `Seal.esl` | 无 |
+/// | 加签之后 | 仍可继续落章 | 理论上不应再有内容变更 |
+///
+/// # 与落章签名的顺序约束
+///
+/// 必须在 `embed_seals_to_ofd` **之后**调用 —— 它要签的是落章完成后的最终字节。
+/// 反过来先封口再落章，封口签名立刻失效。
+///
+/// # 参数
+/// - `data`: 已完成全部落章的 OFD 字节
+/// - `algorithm`: 签名算法（与落章保持一致，否则验签方拿到的证书对不上）
+pub fn seal_ofd_on_save(data: &[u8], algorithm: ses::SealAlgorithm) -> Result<Vec<u8>, String> {
+    let (mut files, file_names) = unzip_to_map(data)?;
+    let doc_root = find_doc_root(&files)?;
+    let doc_xml_path = format!("{}/Document.xml", doc_root);
+    if !files.contains_key(&doc_xml_path) {
+        return Err(format!("未找到 {}", doc_xml_path));
+    }
+
+    // 1. 分配签名目录编号 —— 必须续接已有 `Sign_N`，不能从 0 数（同落章）
+    let idx = next_sign_index(&files, &doc_root);
+    let sign_dir = format!("{}/Signs/Sign_{}", doc_root, idx);
+    let sign_file_path = format!("{}/Signature.xml", sign_dir);
+
+    // 2. 装载签名列表（**必须**带上历史条目，含 `Type`；
+    //    重写时把 `Type` 硬编码成 `Seal` 会把落章签名与封口签名搞混）
+    let list_path = format!("{}/Signs/Signatures.xml", doc_root);
+    let mut sign_entries: Vec<SignListEntry> = files
+        .get(&list_path)
+        .map(|b| parse_signatures_list(&String::from_utf8_lossy(b)))
+        .unwrap_or_default();
+
+    // 3. `Type="Sign"` **不需要** `Seal.esl` —— 表66 里 `Sign` 是纯数字签名，
+    //    没有印章数据结构。早期误以为「所有签名都要一张图」，导致封口时也写
+    //    一份 `Seal.esl`，`ofd_seals.rs` 便把它读成一枚章（幽灵章来源之一）。
+
+    // 4. SES 参数：封口签名同样要有证书（`SES_Signature` 必带 certificate 字段）。
+    //    证书/有效期统一从算法解析，**不能**沿用某一枚章的 seal_info ——
+    //    封口是文档级操作，不该挂在某个具体印章上。
+    let cert_der = ses::cert_der_resolved(algorithm);
+    let (cert_valid_start, cert_valid_end) = ses::cert_validity_of(&cert_der)
+        .unwrap_or(((2025, 1, 1, 0, 0, 0), (2030, 12, 31, 23, 59, 59)));
+    let mut ses_params = ses::SesParams {
+        algorithm,
+        seal_name: "文档封口签名".to_string(),
+        cert_der,
+        sign_time: ses::current_time_tuple(),
+        cert_valid_start,
+        cert_valid_end,
+        seal_valid_start: cert_valid_start,
+        seal_valid_end: cert_valid_end,
+        property_info: format!("/{}", sign_file_path),
+        // 封口签名**没有** eseal —— 表66 的 `Sign` 不含印章数据结构。
+        // 留空即让 `build_tbs_sign` 现场构建一个（`SES_Signature` 结构要求该字段存在），
+        // 但因为没有 `Seal.esl` 与之对应，它只起占位作用。
+        eseal_der_cache: None,
+        ..Default::default()
+    };
+    ses_params.property_info = format!("/{}", sign_file_path);
+
+    // 5. 收集保护范围：**全包**（除签名产物与 OFD.xml）
+    //
+    // 与落章签名不同，这里**不排除** `Annotations.xml` / 页 `Annotation.xml` /
+    // `DocumentRes.xml` —— 保存之后文档不再变，正是补上这些缺口的时候。
+    //
+    // 排除项：
+    //   · `Signs/**`：签名自身产物（含本次要写的这几个），自签无意义且循环依赖
+    //   · `OFD.xml`：它的 `<Signatures>` 入口要等签名列表写完后才更新，先签后写
+    //     自相矛盾
+    let doc_xml_bytes = files[&doc_xml_path].clone();
+    let doc_xml_hash = crypto::sm3_hash(&doc_xml_bytes);
+
+    let mut extra_refs: Vec<(String, Vec<u8>)> = Vec::new();
+    for (path, data) in files.iter() {
+        if path == &doc_xml_path {
+            continue; // 单独作为第一条 Reference
+        }
+        if path.contains("/Signs/") || path.starts_with("Signs/") {
+            continue;
+        }
+        if path == "OFD.xml" {
+            continue;
+        }
+        extra_refs.push((format!("/{}", path), crypto::sm3_hash(data)));
+    }
+    extra_refs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // 6. 构建 `Signature.xml`
+    let sign_id = format!("s{}", idx);
+    let sign_xml = build_sign_xml(
+        &doc_root,
+        &sign_dir,
+        &sign_id,
+        SIGN_TYPE_SIGN,
+        &doc_xml_hash,
+        None, // 封口不单独签某一页：页内容已在 extra_refs 里
+        &extra_refs,
+        None, // 无视觉外观
+        &ses_params,
+    );
+    let sign_xml_bytes = sign_xml.as_bytes().to_vec();
+
+    // 7. 构建 `SignedValue.dat` —— 与落章同一套：裸 `SES_Signature`，
+    //    被签内容是 `Signature.xml` 本身（验签方要重算 `SM3(Signature.xml)`
+    //    比对 `TBS_Sign.dataHash`）
+    let ses_sig_der = ses::build_mock_ses_signature(&ses_params, &sign_xml_bytes);
+    files.insert(format!("{}/SignedValue.dat", sign_dir), ses_sig_der);
+    files.insert(sign_file_path.clone(), sign_xml_bytes);
+
+    // 8. 更新签名列表
+    sign_entries.push(SignListEntry {
+        id: sign_id,
+        sign_type: SIGN_TYPE_SIGN.to_string(),
+        base_loc: format!("/{}", sign_file_path),
+    });
+    files.insert(list_path.clone(), build_signatures_list_xml(&sign_entries).into_bytes());
+
+    // 9. 更新 `OFD.xml` 的 `<Signatures>` 入口（幂等：已存在则改写文本）
+    if let Some(ofd_xml_data) = files.get("OFD.xml").cloned() {
+        let ofd_xml = String::from_utf8_lossy(&ofd_xml_data).to_string();
+        let entry_path = format!("/{}", list_path);
+        let updated = update_ofd_xml(&ofd_xml, &entry_path).ok_or_else(|| {
+            "无法在 OFD.xml 中定位 <DocBody>/<DocRoot> 以插入 <Signatures>".to_string()
+        })?;
+        files.insert("OFD.xml".to_string(), updated.into_bytes());
+    }
+
+    pack_zip(&files, &file_names)
 }
 
 /// 解析 Document.xml 里的 `<Page ID BaseLoc>` 列表（按文档顺序）
@@ -1528,10 +1719,58 @@ fn write_page_annotations(
     Ok(())
 }
 
-/// 构建签名描述文件（Sign_N.xml）—— GB/T 33190-2016 第 18.2 章
+/// 签名类型 —— `GB/T 33190-2016` 表66 的 `Type` 属性只允许两个取值
 ///
-/// `Sign_N.xml` 的根节点是 **`<ofd:Signature>`**（单数），不是 `<ofd:Signatures>`。
+/// | 值 | 含义 | 本引擎用途 |
+/// |---|---|---|
+/// | `Seal` | 安全签章（带印章外观，`SignedValue.dat` 必须是 SES） | 用户落章 |
+/// | `Sign` | 纯数字签名（无外观） | 保存时封口 |
+///
+/// 表66 原文：「`Type` 安全标识类型，可选，默认为 `Seal`。`Seal` 表示安全签章，
+/// `Sign` 表示纯数字签名」。**没有第三种**，写别的值严格阅读器直接忽略这条签名。
+pub const SIGN_TYPE_SEAL: &str = "Seal";
+/// 纯数字签名（无视觉外观），保存封口用
+pub const SIGN_TYPE_SIGN: &str = "Sign";
+
+/// 签名列表条目（`Signs/Signatures.xml` 里的一行）
+///
+/// 早先这里是裸元组 `(id, base_loc)`，`Type="Seal"` 在生成时硬编码 ——
+/// 加了封口签名（`Type="Sign"`）之后必须把类型带上，否则封口签名会被
+/// 登记成「签章」，福昕按 `Seal` 去要求它有 `Seal.esl` 与 `StampAnnot`，
+/// 找不到就判该签名无效。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignListEntry {
+    /// 签名标识，如 `s0`
+    pub id: String,
+    /// `Seal` / `Sign`（见表66）
+    pub sign_type: String,
+    /// 描述文件的包内绝对路径，如 `/Doc_0/Signs/Sign_0/Signature.xml`
+    pub base_loc: String,
+}
+
+/// 视觉外观规格 —— 只有 `Type="Seal"` 的签名才有
+struct StampSpec<'a> {
+    /// 落章坐标（pt），写进 `StampAnnot@Boundary` 前会转 mm
+    seal: &'a PlacedSeal,
+    /// 页的 `ID`（OFD 从 1 开始），写进 `StampAnnot@PageRef`
+    page_id: u32,
+    /// 页面注释的 `Annot@ID`，写进 `StampAnnot@ID`（标准表69 要求两者一致）
+    annot_id: u32,
+}
+
+/// 构建签名描述文件（`Sign_N/Signature.xml`）—— GB/T 33190-2016 第 18.2 章
+///
+/// `Signature.xml` 的根节点是 **`<ofd:Signature>`**（单数），不是 `<ofd:Signatures>`。
 /// 后者是 `Signatures.xml`（签名列表）的根节点，两者是不同文件。
+///
+/// # 一条函数覆盖两种签名
+///
+/// 签章（`Seal`）与封口（`Sign`）的差异只有两处：
+/// ① 有无 `<StampAnnot>` + `<ofd:Seal>` 这段视觉外观；
+/// ② `References` 里有没有单独的页内容文件（封口签的是全包，页文件在 `extra_refs` 里）。
+///
+/// 两个签名共用同一份骨架 —— **不要为了「封口看着简单」另写一个拼 XML 的函数**，
+/// 那样任何一处结构调整（比如给 `SignedInfo` 加字段）都会只改一半。
 ///
 /// # 参数
 /// - `sign_id`: 签名标识，如 `s0`。**必须与 `Signatures.xml` 里
@@ -1539,30 +1778,26 @@ fn write_page_annotations(
 ///   明确要求「`ID` 应与指向文件中根节点标识一致」。福昕按列表遍历签名时，
 ///   会拿列表里的 `ID` 去比对描述文件根节点的 `ID`，对不上就判定这条签名
 ///   记录无效、直接忽略 —— 表现就是「左侧连『管理数字签名』入口都不出现」。
-///   早期版本根节点完全没写 `ID`，正是第三节「第三方不认签名」的原因之一。
-/// - `doc_root`: 文档根目录名（如 `Doc_0`），用于拼包内绝对路径
-/// - `stamp_annot_id`: **页面注释的 `Annot@ID`**。标准表69 要求
-///   `StampAnnot@ID` 就是被引用注释的 ID，用来关联「签名 → 外观」。
-///   早些版本这里自造 `stamp-000` 串，与注释 ID 对不上，阅读器找不到外观。
-/// - `page_id`: 页的 `ID`（OFD 从 1 开始），直接填 `StampAnnot@PageRef`
+/// - `sign_type`: `Seal` / `Sign`（表66）
+/// - `doc_xml_hash`: `Document.xml` 定稿后的 SM3。**必须在所有改写步骤之后算**
+/// - `page_ref`: 本签名单独签的页内容文件 `(相对路径, SM3)`。
+///   落章时传 `Some`；封口时传 `None`（页文件走 `extra_refs` 全量覆盖）
+/// - `stamp`: 视觉外观。封口传 `None`
 fn build_sign_xml(
     doc_root: &str,
     sign_dir: &str,
-    page_xml_path: &str,
-    page_id: u32,
-    stamp_annot_id: u32,
-    seal: &PlacedSeal,
-    doc_xml_hash: &[u8],
-    page_xml_hash: &[u8],
-    extra_refs: &[(String, Vec<u8>)],
-    ses_params: &ses::SesParams,
     sign_id: &str,
+    sign_type: &str,
+    doc_xml_hash: &[u8],
+    page_ref: Option<(&str, &[u8])>,
+    extra_refs: &[(String, Vec<u8>)],
+    stamp: Option<StampSpec>,
+    ses_params: &ses::SesParams,
 ) -> String {
     let doc_xml_hash_b64 = BASE64.encode(doc_xml_hash);
-    let page_xml_hash_b64 = BASE64.encode(page_xml_hash);
 
     // 签名时间格式：标准表67 示例是 `20240229124528`（14 位，无分隔无时区）。
-    // 旧实现写 `2026-07-10T16:30:00+08:00`（ISO 8601 带换行时区），
+    // 旧实现写 `2026-07-10T16:30:00+08:00`（ISO 8601 带时区），
     // 部分阅读器按 xsd:string 直接比较/解析会失配。
     let sign_time = format!(
         "{:04}{:02}{:02}{:02}{:02}{:02}",
@@ -1574,24 +1809,12 @@ fn build_sign_xml(
     //
     // 标准表68 明确写「指向包内的文件，使用绝对路径」，示例也是 `/Doc_0/Document.xml`。
     // 旧实现写 `../../Document.xml` 相对路径 —— 多数阅读器容忍，但严格实现会拒。
-    let doc_xml_ref = format!("/{}/Document.xml", doc_root);
-    let page_rel = format!("/{}", page_xml_path.trim_start_matches('/'));
     let signed_value_path = format!("/{}/SignedValue.dat", sign_dir);
     let seal_esl_path = format!("/{}/Seal.esl", sign_dir);
 
-    // 坐标转换: pt → mm
-    //
-    // ⚠️ 1pt = 25.4/72 mm = 0.352777...，不能用 0.3528 近似 —— 在 200pt 尺度上差
-    // 0.05mm，累计到整页会明显偏移。用 25.4/72 精确值。
-    const PT_TO_MM: f64 = 25.4 / 72.0;
-    let x_mm = seal.x * PT_TO_MM;
-    let y_mm = seal.y * PT_TO_MM;
-    let w_mm = seal.width * PT_TO_MM;
-    let h_mm = seal.height * PT_TO_MM;
-
     let signature_method = ses_params.algorithm.signature_oid();
 
-    // ## 追加额外保护项（P0-4c）
+    // ## 逐条 Reference
     //
     // 只签 `Document.xml` + 单页 `Content.xml` 是**不够的**：章的外观挂在页
     // `Annotation.xml` 上、图片挂在 `DocumentRes.xml`，这些都不在被签范围内，
@@ -1599,9 +1822,19 @@ fn build_sign_xml(
     //
     // `GB/T 33190` 允许一个 `<References>` 下写任意多个 `<Reference>`，
     // 每个一条 `FileRef + CheckValue`。这里把「影响外观与结构」的文件全列进去。
-    let mut extra_refs_xml = String::new();
+    let mut refs_xml = format!(
+        "      <ofd:Reference FileRef=\"/{}/Document.xml\">\n        <ofd:CheckValue>{}</ofd:CheckValue>\n      </ofd:Reference>\n",
+        doc_root, doc_xml_hash_b64
+    );
+    if let Some((path, hash)) = page_ref {
+        refs_xml.push_str(&format!(
+            "      <ofd:Reference FileRef=\"/{}\">\n        <ofd:CheckValue>{}</ofd:CheckValue>\n      </ofd:Reference>\n",
+            path.trim_start_matches('/'),
+            BASE64.encode(hash)
+        ));
+    }
     for (path, hash) in extra_refs {
-        extra_refs_xml.push_str(&format!(
+        refs_xml.push_str(&format!(
             "      <ofd:Reference FileRef=\"{}\">\n        <ofd:CheckValue>{}</ofd:CheckValue>\n      </ofd:Reference>\n",
             path,
             BASE64.encode(hash)
@@ -1619,48 +1852,62 @@ fn build_sign_xml(
     // 精度必须与页面注释的 `Appearance@Boundary` **一致**（那边是 `.3`）。
     // 同一个框在两处写出 `94.06` 和 `94.065`，严格实现会判定
     // 「签名声明的落章区域 ≠ 实际外观区域」，进而认为外观被篡改。
+    let visual_xml = match stamp {
+        Some(s) => {
+            // 坐标转换: pt → mm
+            //
+            // ⚠️ 1pt = 25.4/72 mm = 0.352777...，不能用 0.3528 近似 —— 在 200pt 尺度上差
+            // 0.05mm，累计到整页会明显偏移。用 25.4/72 精确值。
+            const PT_TO_MM: f64 = 25.4 / 72.0;
+            let x_mm = s.seal.x * PT_TO_MM;
+            let y_mm = s.seal.y * PT_TO_MM;
+            let w_mm = s.seal.width * PT_TO_MM;
+            let h_mm = s.seal.height * PT_TO_MM;
+            format!(
+                r#"    <ofd:StampAnnot ID="{annot_id}" PageRef="{page}" Boundary="{x:.3} {y:.3} {w:.3} {h:.3}"/>
+    <ofd:Seal>
+      <ofd:BaseLoc>{seal_path}</ofd:BaseLoc>
+    </ofd:Seal>
+"#,
+                annot_id = s.annot_id,
+                page = s.page_id,
+                x = x_mm, y = y_mm, w = w_mm, h = h_mm,
+                seal_path = seal_esl_path,
+            )
+        }
+        // 封口签名（`Type="Sign"`）**不得**出现 StampAnnot / Seal ——
+        // 标准表66 里 `Sign` 的定义就是「纯数字签名」，不含印章外观。
+        // 早期加封口时忘了这一点，`ofd_seals.rs` 便把封口签名也当成一枚章读出来，
+        // 坐标取默认 (0,0,42,42)，页面上凭空多出一枚左上角的幽灵章。
+        None => String::new(),
+    };
+
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<ofd:Signature xmlns:ofd="{ns}" ID="{id}">
+<ofd:Signature xmlns:ofd="{ns}" ID="{id}" Type="{stype}">
   <ofd:SignedInfo>
     <ofd:Provider ProviderName="DianJu WASM Seal Engine" Company="DianJu" Version="1.0"/>
     <ofd:SignatureMethod>{method}</ofd:SignatureMethod>
     <ofd:SignatureDateTime>{time}</ofd:SignatureDateTime>
     <ofd:References CheckMethod="{check}">
-      <ofd:Reference FileRef="{doc_ref}">
-        <ofd:CheckValue>{doc_hash}</ofd:CheckValue>
-      </ofd:Reference>
-      <ofd:Reference FileRef="{page_ref}">
-        <ofd:CheckValue>{page_hash}</ofd:CheckValue>
-      </ofd:Reference>
-{extra_refs}    </ofd:References>
-    <ofd:StampAnnot ID="{annot_id}" PageRef="{page}" Boundary="{x:.3} {y:.3} {w:.3} {h:.3}"/>
-    <ofd:Seal>
-      <ofd:BaseLoc>{seal_path}</ofd:BaseLoc>
-    </ofd:Seal>
-  </ofd:SignedInfo>
+{refs}    </ofd:References>
+{visual}  </ofd:SignedInfo>
   <ofd:SignedValue>{sv_path}</ofd:SignedValue>
 </ofd:Signature>
 "#,
         ns = OFD_NS,
         id = sign_id,
+        stype = sign_type,
         method = signature_method,
         time = sign_time,
         check = OID_SM3,
-        doc_ref = doc_xml_ref,
-        doc_hash = doc_xml_hash_b64,
-        page_ref = page_rel,
-        page_hash = page_xml_hash_b64,
-        extra_refs = extra_refs_xml,
-        annot_id = stamp_annot_id,
-        page = page_id,
-        x = x_mm, y = y_mm, w = w_mm, h = h_mm,
+        refs = refs_xml,
+        visual = visual_xml,
         sv_path = signed_value_path,
-        seal_path = seal_esl_path,
     )
 }
 
-/// 从已有的 `Signs/Signatures.xml` 里解析出 `(sign_id, BaseLoc)` 列表
+/// 从已有的 `Signs/Signatures.xml` 里解析出签名条目列表
 ///
 /// ## 为什么需要它
 ///
@@ -1671,10 +1918,16 @@ fn build_sign_xml(
 ///
 /// 所以每次生成列表前，必须先把已有条目读进来，再追加本次新增的。
 ///
-/// 解析刻意写得宽松：只按 `<Signature ... ID=".." ... BaseLoc="..">` 的
-/// 属性抓取，不依赖命名空间前缀（`ofd:Signature` 和 `Signature` 都认）。
-fn parse_signatures_list(xml: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
+/// ## 必须连 `Type` 一起读回
+///
+/// 早先这里只取 `(ID, BaseLoc)`，重写时 `Type="Seal"` 硬编码 ——
+/// 一旦包里有 `Type="Sign"` 的封口签名，重写后它的类型就被改成 `Seal`。
+/// 福昕按 `Seal` 去要求它必须有 `Seal.esl` 与 `StampAnnot`，找不到判为无效。
+///
+/// 解析刻意写得宽松：只按 `<Signature ... />` 的属性抓取，不依赖命名空间
+/// 前缀（`ofd:Signature` 和 `Signature` 都认）。
+fn parse_signatures_list(xml: &str) -> Vec<SignListEntry> {
+    let mut out: Vec<SignListEntry> = Vec::new();
     let mut pos = 0usize;
 
     while let Some(lt_rel) = xml[pos..].find('<') {
@@ -1702,9 +1955,13 @@ fn parse_signatures_list(xml: &str) -> Vec<(String, String)> {
             let id = extract_xml_attr(tag_text, "ID");
             let base_loc = extract_xml_attr(tag_text, "BaseLoc");
             if let (Some(id), Some(loc)) = (id, base_loc) {
+                // 表66：`Type` 可选，默认 `Seal`
+                let sign_type = extract_xml_attr(tag_text, "Type")
+                    .filter(|t| t == SIGN_TYPE_SEAL || t == SIGN_TYPE_SIGN)
+                    .unwrap_or_else(|| SIGN_TYPE_SEAL.to_string());
                 // 去重：同 ID 只保留一条（幂等重签的场景）
-                if !out.iter().any(|(x, _)| *x == id) {
-                    out.push((id, loc));
+                if !out.iter().any(|e| e.id == id) {
+                    out.push(SignListEntry { id, sign_type, base_loc: loc });
                 }
             }
         }
@@ -1743,12 +2000,13 @@ fn extract_xml_attr(tag_text: &str, attr: &str) -> Option<String> {
 
 /// 构建签名列表文件（`Signs/Signatures.xml`）—— GB/T 33190-2016 第 18.1 章
 ///
-/// 整个文档只有**一份**，登记所有 `Sign_N.xml` 的入口。
+/// 整个文档只有**一份**，登记所有签名描述文件的入口。
 /// `OFD.xml` 的 `DocBody` 下用 `<ofd:Signatures>` 指向它。
 ///
 /// ```xml
 /// <ofd:Signatures xmlns:ofd="http://www.ofdspec.org/2016">
-///   <ofd:Signature ID="s1" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_0/Sign_0.xml"/>
+///   <ofd:Signature ID="s0" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_0/Signature.xml"/>
+///   <ofd:Signature ID="s1" Type="Sign" BaseLoc="/Doc_0/Signs/Sign_1/Signature.xml"/>
 ///   <ofd:MaxSignId>s1</ofd:MaxSignId>
 /// </ofd:Signatures>
 /// ```
@@ -1756,13 +2014,14 @@ fn extract_xml_attr(tag_text: &str, attr: &str) -> Option<String> {
 /// 旧实现完全没有这个文件，只写了 `<Signs><SignID>` —— 标准表3 里
 /// `DocBody` 的子元素是 `DocInfo / DocRoot / Versions / Signatures`，
 /// **没有 `Signs`**。没有签名列表，阅读器不知道有哪些签名，自然不显示。
-fn build_signatures_list_xml(sign_entries: &[(String, String)]) -> String {
-    // sign_entries: (sign_id, 包内绝对路径)
+fn build_signatures_list_xml(sign_entries: &[SignListEntry]) -> String {
     let mut body = String::new();
-    for (id, path) in sign_entries {
+    for e in sign_entries {
+        // `Type` 必须逐条照抄条目自己的值 —— 早先硬编码 `Seal`，
+        // 封口签名（`Sign`）会被登记成签章，阅读器按签章去校验外观而失败。
         body.push_str(&format!(
-            "  <ofd:Signature ID=\"{}\" Type=\"Seal\" BaseLoc=\"{}\"/>\n",
-            id, path
+            "  <ofd:Signature ID=\"{}\" Type=\"{}\" BaseLoc=\"{}\"/>\n",
+            e.id, e.sign_type, e.base_loc
         ));
     }
     // `MaxSignId` 是「已用到的最大标识」，标准（表66）推荐 `sNNN` 从 1 开始。
@@ -1773,7 +2032,7 @@ fn build_signatures_list_xml(sign_entries: &[(String, String)]) -> String {
     // 这里对 `s<数字>` 形式按数字比较，其他形式退化为字符串比较。
     let max_id = sign_entries
         .iter()
-        .map(|(id, _)| id.clone())
+        .map(|e| e.id.clone())
         .max_by(|a, b| {
             let na = a.strip_prefix('s').and_then(|x| x.parse::<u64>().ok());
             let nb = b.strip_prefix('s').and_then(|x| x.parse::<u64>().ok());
@@ -1997,15 +2256,17 @@ mod tests {
         let xml = build_sign_xml(
             "Doc_0",
             "Doc_0/Signs/Sign_0",
-            "Doc_0/Pages/Page_1.xml",
-            1,
-            1003,
-            &seal,
-            &doc_hash,
-            &page_hash,
-            &[],
-            &params,
             "s0",
+            SIGN_TYPE_SEAL,
+            &doc_hash,
+            Some(("Doc_0/Pages/Page_1.xml", &page_hash)),
+            &[],
+            Some(StampSpec {
+                seal: &seal,
+                page_id: 1,
+                annot_id: 1003,
+            }),
+            &params,
         );
 
         // ## 根节点必须是单数 <ofd:Signature>
@@ -2101,8 +2362,22 @@ mod tests {
     #[test]
     fn test_build_signatures_list_xml() {
         let entries = vec![
-            ("s1".to_string(), "/Doc_0/Signs/Sign_0/Sign_0.xml".to_string()),
-            ("s2".to_string(), "/Doc_0/Signs/Sign_1/Sign_1.xml".to_string()),
+            SignListEntry {
+                id: "s1".to_string(),
+                sign_type: SIGN_TYPE_SEAL.to_string(),
+                base_loc: "/Doc_0/Signs/Sign_0/Signature.xml".to_string(),
+            },
+            SignListEntry {
+                id: "s2".to_string(),
+                sign_type: SIGN_TYPE_SEAL.to_string(),
+                base_loc: "/Doc_0/Signs/Sign_1/Signature.xml".to_string(),
+            },
+            // 封口签名必须原样保留 `Type="Sign"`，不能被改写成 `Seal`
+            SignListEntry {
+                id: "s3".to_string(),
+                sign_type: SIGN_TYPE_SIGN.to_string(),
+                base_loc: "/Doc_0/Signs/Sign_2/Signature.xml".to_string(),
+            },
         ];
         let xml = build_signatures_list_xml(&entries);
 
@@ -2110,15 +2385,71 @@ mod tests {
         assert!(xml.contains("<ofd:Signatures "), "根节点应为 <ofd:Signatures>: {xml}");
         // 每个签名一条 <ofd:Signature ID Type BaseLoc/>
         assert!(
-            xml.contains(r#"<ofd:Signature ID="s1" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_0/Sign_0.xml"/>"#),
+            xml.contains(r#"<ofd:Signature ID="s1" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_0/Signature.xml"/>"#),
             "签名条目结构不符: {xml}"
         );
         assert!(
-            xml.contains(r#"<ofd:Signature ID="s2" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_1/Sign_1.xml"/>"#),
+            xml.contains(r#"<ofd:Signature ID="s2" Type="Seal" BaseLoc="/Doc_0/Signs/Sign_1/Signature.xml"/>"#),
             "签名条目结构不符: {xml}"
         );
+        assert!(
+            xml.contains(r#"<ofd:Signature ID="s3" Type="Sign" BaseLoc="/Doc_0/Signs/Sign_2/Signature.xml"/>"#),
+            "封口签名必须保留 Type=\"Sign\"（不能硬编码成 Seal）: {xml}"
+        );
         // MaxSignId 取最后一个
-        assert!(xml.contains("<ofd:MaxSignId>s2</ofd:MaxSignId>"), "MaxSignId 不符: {xml}");
+        assert!(xml.contains("<ofd:MaxSignId>s3</ofd:MaxSignId>"), "MaxSignId 不符: {xml}");
+    }
+
+    /// 封口签名（`Type="Sign"`）**不得**带 `StampAnnot` / `Seal`
+    ///
+    /// ## 为什么这条必须断言
+    ///
+    /// `ofd_seals::parse_one_sign` 早先「没有 Boundary 也返回 Some、坐标退默认
+    /// (0,0,42,42)」，于是封口签名会被读成一枚章 —— 每次保存后重开文档，
+    /// 页面左上角就凭空多一枚幽灵章。本次把判据改成「无 StampAnnot 即非视觉签名」，
+    /// 但这只是解析端兜底；**源头**是构建时就不该把外观写进 `Sign` 类型的签名。
+    #[test]
+    fn test_seal_closure_has_no_visual() {
+        let params = ses::SesParams::default();
+        let doc_hash = crypto::sm3_hash(b"<Document/>");
+
+        let xml = build_sign_xml(
+            "Doc_0",
+            "Doc_0/Signs/Sign_2",
+            "s2",
+            SIGN_TYPE_SIGN,
+            &doc_hash,
+            None,
+            &[(
+                "/Doc_0/Pages/Page_1/Annotation.xml".to_string(),
+                crypto::sm3_hash(b"<Annot/>"),
+            )],
+            None,
+            &params,
+        );
+
+        assert!(
+            xml.contains(r#"Type="Sign""#),
+            "根节点必须带 Type=\"Sign\": {xml}"
+        );
+        assert!(
+            !xml.contains("StampAnnot"),
+            "封口签名不得含 StampAnnot（否则会被画成幽灵章）: {xml}"
+        );
+        assert!(
+            !xml.contains("<ofd:Seal>"),
+            "封口签名不得含 <ofd:Seal> 区块: {xml}"
+        );
+        // 保护范围必须覆盖「落章签名排除掉的那些文件」—— 这正是封口的意义
+        assert!(
+            xml.contains(r#"FileRef="/Doc_0/Pages/Page_1/Annotation.xml""#),
+            "封口签名必须把页注释文件纳入保护: {xml}"
+        );
+        // 页内容文件这次不单独签（走 extra_refs），但仍应在 References 里出现时由调用方负责
+        assert!(
+            xml.contains(r#"FileRef="/Doc_0/Document.xml""#),
+            "封口签名也必须保护 Document.xml: {xml}"
+        );
     }
 
     /// `OFD.xml` 的 `<DocBody>` 必须写 `<Signatures>`（ST_Loc），不是 `<Signs>`

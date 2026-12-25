@@ -1173,8 +1173,14 @@ impl DocumentEngine {
             }
         };
 
-        // 枚举签名目录，按落章顺序与印章下标对应
-        let dirs = crate::ofd_verify::list_sign_dirs(&files);
+        // ## 必须用「带视觉外观」的签名目录，不能用全部签名
+        //
+        // 保存时会追加一条封口签名（`Type="Sign"`，无 `StampAnnot`）。
+        // 若这里用 `list_sign_dirs`（全部签名），落 2 枚章 + 1 个封口后
+        // 包里有 3 个目录、引擎里只有 2 枚章 → 第 2 枚章会去验封口那一条，
+        // 报「摘要不符」。`list_visual_sign_dirs` 的过滤口径与
+        // `ofd_seals::parse_builtin_seals` 完全一致，索引才对得上。
+        let dirs = crate::ofd_verify::list_visual_sign_dirs(&files);
         if dirs.is_empty() {
             // 兜底：若 raw_data 还是签署前的包（例如引擎刚载入、尚未签署），
             // 再试一次 original_data —— 让它至少能报出"没有签名"而不是空。
@@ -1185,7 +1191,7 @@ impl DocumentEngine {
             };
             let alt_dirs = alt
                 .as_ref()
-                .map(|f| crate::ofd_verify::list_sign_dirs(f))
+                .map(|f| crate::ofd_verify::list_visual_sign_dirs(f))
                 .unwrap_or_default();
             if alt_dirs.is_empty() {
                 return serde_json::json!({

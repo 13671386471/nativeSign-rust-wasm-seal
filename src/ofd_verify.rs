@@ -903,6 +903,53 @@ pub fn list_sign_dirs(
     out
 }
 
+/// 枚举**带视觉外观**的签名目录（即页面上真实可见的一枚章）
+///
+/// # 为什么需要过滤
+///
+/// `list_sign_dirs` 返回包里**全部**签名，包括保存时追加的封口签名
+/// （`Type="Sign"`，无 `StampAnnot`）。而引擎内的 `seals` 只含可见的章
+/// （`ofd_seals::parse_builtin_seals` 已把无外观的签名滤掉）。
+///
+/// 两边若都用「第 i 个」对齐就会错位：落 2 枚章 + 1 个封口，包里有 3 个
+/// 签名目录，引擎里只有 2 枚章 —— 第 2 枚章会去验封口那一条，
+/// 用户看到「后盖的章验证失败 / 摘要不符」。
+///
+/// 所以「第 i 枚章 ↔ 第 i 个**带 StampAnnot 的**签名」才是正确的对应关系，
+/// 与 `parse_builtin_seals` 的过滤口径必须完全一致。
+pub fn list_visual_sign_dirs(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+) -> Vec<(String, String)> {
+    list_sign_dirs(files)
+        .into_iter()
+        .filter(|(_id, dir)| {
+            // 标准名 `Signature.xml`；找不到就退到该目录下任意 xml
+            let std_path = format!("{}/Signature.xml", dir);
+            let key = if files.contains_key(&std_path) {
+                Some(std_path)
+            } else {
+                let prefix = format!("{}/", dir);
+                files
+                    .keys()
+                    .find(|k| {
+                        k.starts_with(&prefix)
+                            && k.to_lowercase().ends_with(".xml")
+                            && !k.contains("SignedValue")
+                    })
+                    .cloned()
+            };
+            key.and_then(|p| files.get(&p).cloned())
+                .map(|b| {
+                    let xml = String::from_utf8_lossy(&b);
+                    // 与 `ofd_seals::parse_one_sign` 同一判据：没有 Boundary
+                    // 就没有位置，页面上画不出任何东西
+                    xml.contains("StampAnnot") && xml.contains("Boundary=")
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

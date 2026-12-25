@@ -192,6 +192,8 @@ def verify(path):
             r.check(tag + '签名文件存在', sign_path in files, sign_path)
             if sign_path not in files:
                 continue
+            # 签名目录（形如 `Doc_0/Signs/Sign_2`），用于检查 Seal.esl 是否被误写
+            base_loc_dir = sign_path.rsplit('/', 1)[0] if '/' in sign_path else ''
 
             # ---------- Sign_N.xml ----------
             sx = ET.fromstring(files[sign_path])
@@ -251,27 +253,55 @@ def verify(path):
                 r.check(tag + 'CheckValue 与实际 SM3 一致 ' + fref, cv == actual,
                         '' if cv == actual else 'decl=%s actual=%s' % (cv, actual))
 
-            # StampAnnot：全属性
-            sa = si.find(qs('StampAnnot'))
-            r.check(tag + '有 <ofd:StampAnnot>', sa is not None)
-            if sa is None:
-                continue
-            r.check(tag + 'StampAnnot@ID 是数字', (sa.get('ID') or '').isdigit(), sa.get('ID'))
-            r.check(tag + 'StampAnnot@PageRef 存在', sa.get('PageRef') is not None, sa.get('PageRef'))
-            bd = (sa.get('Boundary') or '').split()
-            r.check(tag + 'StampAnnot@Boundary 是 4 个数', len(bd) == 4, ' '.join(bd))
-            r.check(tag + 'StampAnnot 无旧 PageRef 子元素', sa.find(qs('PageRef')) is None)
-            r.check(tag + 'StampAnnot 无旧 Boundary 子元素', sa.find(qs('Boundary')) is None)
+            # ── 视觉外观：按签名类型分流 ──
+            #
+            # GB/T 33190-2016 表66 把签名分成两类：
+            #   · Type="Seal" 安全签章 —— 必须有 StampAnnot（位置）+ Seal/BaseLoc（外观）
+            #   · Type="Sign" 纯数字签名 —— **按标准就没有任何视觉外观**
+            #
+            # 早先这里无条件要求每条签名都有 StampAnnot，于是加了保存封口签名
+            # （Type="Sign"）之后本工具必然报 FAIL —— 那是断言口径错了，
+            # 不是产物错了。封口签名反而是「写了 StampAnnot 才有问题」：
+            # 解析端会把无 Boundary 的签名当成一枚章，页面上凭空多出幽灵章。
+            sign_type = ent.get('Type') or 'Seal'   # 表66：可选，默认 Seal
+            is_seal_type = (sign_type == 'Seal')
 
-            # Seal / BaseLoc 在 SignedInfo 内
+            sa = si.find(qs('StampAnnot'))
+            if is_seal_type:
+                r.check(tag + '有 <ofd:StampAnnot>', sa is not None)
+            else:
+                r.check(tag + 'Type="Sign" 不得有 <ofd:StampAnnot>', sa is None,
+                        '' if sa is None else '出现了 StampAnnot（会被画成幽灵章）')
+
+            if sa is not None:
+                r.check(tag + 'StampAnnot@ID 是数字', (sa.get('ID') or '').isdigit(), sa.get('ID'))
+                r.check(tag + 'StampAnnot@PageRef 存在', sa.get('PageRef') is not None, sa.get('PageRef'))
+                bd = (sa.get('Boundary') or '').split()
+                r.check(tag + 'StampAnnot@Boundary 是 4 个数', len(bd) == 4, ' '.join(bd))
+                r.check(tag + 'StampAnnot 无旧 PageRef 子元素', sa.find(qs('PageRef')) is None)
+                r.check(tag + 'StampAnnot 无旧 Boundary 子元素', sa.find(qs('Boundary')) is None)
+            elif not is_seal_type:
+                pass  # 封口签名没有外观，后续外观相关断言全部跳过
+
+            # Seal / BaseLoc 在 SignedInfo 内（同样只对 Seal 类型成立）
+            #
+            # Type="Sign" 是纯数字签名，标准里没有印章数据结构，
+            # 因此既不该有 <ofd:Seal>，也不该写 Seal.esl 文件。
             seal = si.find(qs('Seal'))
-            r.check(tag + 'Seal 在 SignedInfo 内', seal is not None)
-            r.check(tag + '无旧 <ofd:SealObj>', si.find(qs('SealObj')) is None and
-                    (seal is None or seal.find(qs('SealObj')) is None))
-            bl = seal.find(qs('BaseLoc')) if seal is not None else None
-            r.check(tag + 'Seal 子元素 <ofd:BaseLoc>',
-                    bl is not None and (bl.text or '').strip() != '',
-                    (bl.text or '').strip() if bl is not None else '')
+            if is_seal_type:
+                r.check(tag + 'Seal 在 SignedInfo 内', seal is not None)
+                r.check(tag + '无旧 <ofd:SealObj>', si.find(qs('SealObj')) is None and
+                        (seal is None or seal.find(qs('SealObj')) is None))
+                bl = seal.find(qs('BaseLoc')) if seal is not None else None
+                r.check(tag + 'Seal 子元素 <ofd:BaseLoc>',
+                        bl is not None and (bl.text or '').strip() != '',
+                        (bl.text or '').strip() if bl is not None else '')
+            else:
+                r.check(tag + 'Type="Sign" 不得有 <ofd:Seal>', seal is None,
+                        '' if seal is None else '出现了 Seal 区块')
+                esl = base_loc_dir + '/Seal.esl'
+                r.check(tag + 'Type="Sign" 不写 Seal.esl', esl not in files,
+                        '' if esl not in files else '意外存在 ' + esl)
 
             # SignedValue：元素文本
             sv = sx.find(qs('SignedValue'))
@@ -282,12 +312,18 @@ def verify(path):
 
             # 元素顺序
             order = [c.tag.split('}')[-1] for c in list(si)]
+            want_order = ['Provider', 'SignatureMethod', 'SignatureDateTime', 'References']
+            if is_seal_type:
+                want_order += ['StampAnnot', 'Seal']
             r.check(tag + 'SignedInfo 子元素顺序',
-                    order == ['Provider', 'SignatureMethod', 'SignatureDateTime',
-                              'References', 'StampAnnot', 'Seal'], str(order))
+                    order == want_order, str(order))
             top = [c.tag.split('}')[-1] for c in list(sx)]
             r.check(tag + 'Signature 子元素 = SignedInfo, SignedValue',
                     top == ['SignedInfo', 'SignedValue'], str(top))
+
+            # 外观相关交叉验证只对 Seal 类型做
+            if sa is None:
+                continue
 
             # StampAnnot@ID / Boundary 与页面注释交叉验证
             want_id = sa.get('ID')

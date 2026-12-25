@@ -476,6 +476,51 @@ pub async fn save_to(file_name: &str, format: &str, flags: i32) -> Result<String
             ).into());
         }
 
+        // ━━ 封口签名：每次保存都追加一条 `Type="Sign"` 的全包签名 ━━
+        //
+        // ## 为什么必须在保存时做（而不是落章时）
+        //
+        // 落章签名为了「允许后续继续加签」，`References` 按 `GB/T 33190` 18.1
+        // 刻意排除了三类「后续必追加」的文件（`Annotations.xml` /
+        // `Pages/**/Annotation.xml` / `DocumentRes.xml`）。代价是「把章挪个位置」
+        // 这类篡改靠摘要查不出来。
+        //
+        // 保存是最后一个改动点，此后再无内容变更，正好补上这个缺口：
+        // 对**全包**做一次签名，把之前排除的文件也纳入保护。
+        // 顺序上必须在落章嵌入**之后**，否则封口签名立刻失效。
+        //
+        // 用户拍板「每次保存都封口」，所以这里不看有没有新章 ——
+        // 反复保存会产生多条封口签名，这是预期行为（与 PDF 多次签署同理）。
+        if matches!(engine.doc.state.doc_type, types::DocType::Ofd) {
+            let algorithm = match engine.sign_config.algorithm {
+                types::Algorithm::Rsa => ses::SealAlgorithm::Rsa,
+                types::Algorithm::Sm2 => ses::SealAlgorithm::Sm2,
+            };
+            let before_len = engine.doc.state.raw_data.len();
+            match ofd_sign::seal_ofd_on_save(&engine.doc.state.raw_data, algorithm) {
+                Ok(sealed) => {
+                    let after_len = sealed.len();
+                    engine.doc.state.raw_data = sealed;
+                    web_sys::console::log_1(&format!(
+                        "[save_to] OFD 封口签名完成, {} → {} bytes",
+                        before_len, after_len
+                    ).into());
+                }
+                Err(e) => {
+                    // ## 封口失败**不能**静默
+                    //
+                    // 落章本身是成功的，只是补的那层保护没加上。静默吞掉会让
+                    // 用户以为「已完整签名」，实际仍是被排除三类文件的旧状态。
+                    // 这里向上抛错 —— `save_to` 的调用方（前端 doSave）会提示，
+                    // 用户能明确知道这一轮封口没成。
+                    web_sys::console::error_1(
+                        &format!("[save_to] OFD 封口签名失败: {}", e).into()
+                    );
+                    return Err(JsValue::from_str(&format!("OFD 封口签名失败: {}", e)));
+                }
+            }
+        }
+
         engine.doc.save_to(file_name, format, flags)
             .map_err(|e| JsValue::from_str(&e))
     })

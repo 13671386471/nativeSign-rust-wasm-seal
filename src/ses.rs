@@ -658,6 +658,16 @@ pub fn get_mock_cert_issuer(algorithm: SealAlgorithm) -> String {
 /// Validity ::= SEQUENCE { notBefore Time, notAfter Time }
 /// ```
 /// 注意 `version` 是 `[0]` EXPLICIT（tag `0xA0`），可选 —— 必须先探测再决定偏移。
+/// 读取证书 DER 里的有效期区间（`notBefore`, `notAfter`）
+///
+/// 对外暴露给 `ofd_sign::seal_ofd_on_save` 之类的文档级签名使用 ——
+/// 封口签名不挂在任何具体印章上，只能从算法对应的证书直接读有效期。
+pub fn cert_validity_of(
+    cert: &[u8],
+) -> Option<((u32, u32, u32, u32, u32, u32), (u32, u32, u32, u32, u32, u32))> {
+    parse_cert_validity(cert)
+}
+
 fn parse_cert_validity(cert: &[u8]) -> Option<((u32, u32, u32, u32, u32, u32), (u32, u32, u32, u32, u32, u32))> {
     /// 读一个 TLV：返回 (tag, content_start, content_len)
     fn read_tlv(buf: &[u8], pos: usize) -> Option<(u8, usize, usize)> {

@@ -102,18 +102,41 @@ pub fn parse_builtin_seals(data: &[u8]) -> Vec<PlacedSeal> {
     let page_id_order = read_page_id_order(&mut archive, &doc_root);
 
     let mut seals: Vec<PlacedSeal> = Vec::new();
+    // 有签名的描述文件但**没有**视觉外观（封口签名）—— 计数用，不能变成章
+    //
+    // ## 为什么要单独记
+    //
+    // 早先 `None` 一律 push `empty_seal`，于是每次保存后的文档重开都多一枚
+    // 左上角幽灵章。但反过来「直接忽略」也不对：这些签名证明文档确实被签署过，
+    // 前端的「已签文档只读」判据要看它们，否则一份「只封口未落章」的文档
+    // 会被当成未签、允许继续落章。
+    let mut non_visual_signs = 0usize;
     for (idx, path) in sign_files.iter().enumerate() {
         match parse_one_sign(&mut archive, path, &page_id_order, doc_root.as_str()) {
-            Some(mut s) => {
-                s.id = idx;
-                seals.push(s);
+            ParsedSign::Seal(mut s) => {
+                // 序号必须按「已收集到的章」重新编，不能用文件下标 ——
+                // 中间夹着封口签名时，文件下标会让章的 id 出现空洞。
+                s.id = seals.len();
+                seals.push(*s);
             }
-            None => {
+            ParsedSign::NonVisual => {
+                non_visual_signs += 1;
+                log(&format!("[ofd_seals] {} 是无外观的数字签名（封口），不计为章", path));
+            }
+            ParsedSign::Broken => {
                 // 即使结构不完整，也说明文档里存在签章节点 —— 记为"已签署但信息不全"
                 log(&format!("[ofd_seals] {} 结构不完整，按已签署处理", path));
-                seals.push(empty_seal(idx));
+                let mut s = empty_seal(seals.len());
+                s.id = seals.len();
+                seals.push(s);
             }
         }
+    }
+    if non_visual_signs > 0 {
+        log(&format!(
+            "[ofd_seals] 另有 {} 条无外观的数字签名（封口签名）",
+            non_visual_signs
+        ));
     }
 
     // 3) 再兜底：页面批注里 Type=Seal/Stamp 的也算自带签章
@@ -342,14 +365,38 @@ fn collect_sign_ids(
     out
 }
 
-/// 解析单个 Sign_N.xml
+/// 单个签名描述文件的解析结果
+///
+/// ## 为什么必须区分「非视觉签名」与「结构破损的签章」
+///
+/// 早先 `parse_one_sign` 返回 `Option<PlacedSeal>`，`None` 一律被当作
+/// 「结构不完整的签章」，push 一枚 `empty_seal`（坐标 0,0，尺寸 120×120）。
+/// 加了保存封口签名（`Type="Sign"`，**本来就没有外观**）后，这个兜底
+/// 立刻变成 bug：每次保存后的文档重开都多一枚左上角幽灵章。
+///
+/// 两者的区别是本质的：
+/// - `NonVisual`：标准允许的正常情况（表66 的 `Sign`），**不该出现在页面上**
+/// - `Broken`：本该有外观却没读到（页注释/资源丢失），要保留「已签署」标记
+enum ParsedSign {
+    /// 带 `StampAnnot` 的签章 —— 页面上真实可见的一枚章
+    Seal(Box<PlacedSeal>),
+    /// 无 `StampAnnot` 的纯数字签名（封口签名），不是章
+    NonVisual,
+    /// 有 `StampAnnot` 但结构不完整，按「已签署但信息不全」处理
+    Broken,
+}
+
+/// 解析单个签名描述文件
 fn parse_one_sign(
     archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
     path: &str,
     page_id_order: &[u32],
     doc_root: &str,
-) -> Option<PlacedSeal> {
-    let xml = read_zip_str(archive, path)?;
+) -> ParsedSign {
+    let xml = match read_zip_str(archive, path) {
+        Some(x) => x,
+        None => return ParsedSign::Broken,
+    };
     let mut r = Reader::from_str(&xml);
     r.config_mut().trim_text(true);
     let mut buf = Vec::new();
@@ -468,8 +515,24 @@ fn parse_one_sign(
     // 旧格式（ISO 8601）原样保留。
     let sign_time = format_sign_time(&sign_time);
 
-    // 必须有 StampAnnot 的 Boundary 才算能定位；缺了也返回（按已签署处理）
-    let (x_mm, y_mm, w_mm, h_mm) = boundary.unwrap_or((0.0, 0.0, 42.0, 42.0));
+    // ## 只有带 `StampAnnot` 的签名才是「页面上的章」
+    //
+    // `GB/T 33190-2016` 表66 把签名分成两类：
+    //   · `Type="Seal"` 安全签章 —— 必须有 `StampAnnot`（位置）+ `Seal.esl`（外观）
+    //   · `Type="Sign"` 纯数字签名 —— **没有**任何视觉外观
+    //
+    // 保存时追加的封口签名就是 `Sign`。早先这里「没有 Boundary 也返回 Some、
+    // 坐标退默认 (0,0,42,42)」，于是封口签名被当成一枚章读出来 —— 用户重开
+    // 已签文档会看到页面左上角凭空多出一枚不存在的章（幽灵章）。
+    //
+    // 判定用 `boundary.is_none()` 而不是读 `Type` 属性：`Type` 只是本次
+    // 封口签名自己写的，第三方产物完全可能不写 `Type`（表66 里它是可选、
+    // 默认 `Seal`）却又确实没有 `StampAnnot`。**没有位置就无法在页面上画任何东西**，
+    // 这个判据对所有来源都成立。
+    if boundary.is_none() {
+        return ParsedSign::NonVisual;
+    }
+    let (x_mm, y_mm, w_mm, h_mm) = boundary.unwrap();
     const MM_TO_PT: f64 = 2.834_645_669_291_338;
     let (x_pt, y_pt, w_pt, h_pt) = (x_mm * MM_TO_PT, y_mm * MM_TO_PT, w_mm * MM_TO_PT, h_mm * MM_TO_PT);
 
@@ -503,7 +566,7 @@ fn parse_one_sign(
         Some(if algorithm.is_empty() { "OFD 签章".to_string() } else { algorithm }),
     );
 
-    Some(PlacedSeal {
+    ParsedSign::Seal(Box::new(PlacedSeal {
         id: 0,
         page_index,
         x: x_pt,
@@ -515,7 +578,7 @@ fn parse_one_sign(
         signed: true,
         byte_range: None,
         pkcs7: None,
-    })
+    }))
 }
 
 

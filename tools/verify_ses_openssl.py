@@ -416,14 +416,24 @@ def cert_info(tmpdir, cert_der):
 # ---------------------------------------------------------------------------
 
 
-def load_der(path):
-    """支持传 .ofd（自动抽第一个 SignedValue.dat）或直接传 DER。"""
+def load_der(path, which=None):
+    """支持传 .ofd（自动抽第一个 SignedValue.dat）或直接传 DER。
+
+    `which` 可指定签名目录名（如 `Sign_2`），用于校验非首条签名 ——
+    保存会追加封口签名，包内往往有多条，默认取第一条不一定是要验的那一条。
+    """
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if n.endswith("SignedValue.dat")]
             if not names:
                 raise SystemExit("包内没有 SignedValue.dat：%s" % path)
             names.sort()
+            if which:
+                picked = [n for n in names if ("/%s/" % which) in n]
+                if not picked:
+                    raise SystemExit("包内没有 %s 目录下的 SignedValue.dat，可选：%s"
+                                     % (which, ", ".join(names)))
+                names = picked
             extra = {}
             # 顺手把同目录的 Signature.xml 也取出来，用于摘要核对
             sv = names[0]
@@ -440,15 +450,16 @@ def load_der(path):
 
 def main():
     if len(sys.argv) < 2:
-        print("用法: python tools/verify_ses_openssl.py <file.ofd | SignedValue.dat>")
+        print("用法: python tools/verify_ses_openssl.py <file.ofd | SignedValue.dat> [签名目录名，如 Sign_2]")
         return 2
 
     path = sys.argv[1]
+    which = sys.argv[2] if len(sys.argv) > 2 else None
     if not os.path.exists(path):
         print("文件不存在: %s" % path)
         return 2
 
-    der, extra, entry = load_der(path)
+    der, extra, entry = load_der(path, which)
     print("=" * 72)
     print("SES_Signature 独立复验（OpenSSL + 手写 DER 解析）")
     print("=" * 72)
