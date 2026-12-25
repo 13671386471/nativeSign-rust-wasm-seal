@@ -256,6 +256,20 @@
   .seal-overlay .page-flag:hover{opacity:1;background:#fbdcdc;}
   .seal-overlay .page-flag .d{width:4px;height:4px;border-radius:50%;background:#e03e3e;}
 
+  /* ================= 印章跟手（落章预览） =================
+     由 src/lib.rs::select_point 注入的 JS 创建并驱动，DOM 节点常驻在这里，
+     尺寸/位置每一帧由 Rust 传入的 SEAL_W / SEAL_H 与页尺寸算出来。
+     故意不带虚线边框：半透明的章本身边界就够清楚，加框反而像选中态。 */
+  .seal-follow{
+    position:absolute;left:0;top:0;z-index:3;
+    display:none;pointer-events:none;
+    opacity:.7;
+    will-change:transform;
+    /* 章本身是透明 PNG，加一点投影才能在纯白页面上看出位置 */
+    filter:drop-shadow(0 1px 4px rgba(15,23,42,.18));
+    user-select:none;-webkit-user-drag:none;
+  }
+
   .pulse{
     position:absolute;pointer-events:none;border-radius:50%;
     border:2px solid rgba(220,38,38,.9);
@@ -734,6 +748,7 @@
            Rust 的 clear_all_canvases 只移除 __pg_ 前缀的 canvas 子元素，不会误删这个 div。 -->
       <div id="screen">
         <div class="seal-overlay" id="sealOverlay"></div>
+        <img id="sealFollow" class="seal-follow" alt="" draggable="false">
       </div>
 
     </div>

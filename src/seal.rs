@@ -34,6 +34,37 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 ///   · 若接入 RFC3161 时间戳仍不够，按报错给出的建议值再上调即可
 const SIGNATURE_CONTENTS_SIZE: usize = 12288;
 
+/// 落章印章的默认宽度（PDF 点，约 42mm）
+///
+/// ⚠️ 提为模块级常量，**唯一来源**。幽灵章预览（`lib.rs::select_point` 注入的 JS）
+/// 必须用同一个值算显示尺寸 —— 否则「预览位置 ≠ 落章位置」，
+/// 用户看到章浮在某处、点下去却落在另一处。改这个值不需要动 JS。
+pub const SEAL_W: f64 = 120.0;
+/// 落章印章的默认高度（PDF 点）
+pub const SEAL_H: f64 = 120.0;
+
+/// 由「章中心在页内的归一化坐标」算落章矩形的左上角（PDF 点）。
+///
+/// 传进来的鼠标位置语义是「**点击点 = 印章中心**」，这里换算成左上角，
+/// 并夹在页面内避免印章越界（靠页边落章时章会被"顶住"回页内）。
+///
+/// # ⚠️ 幽灵章预览必须走同一套公式
+///
+/// JS 侧在 `lib.rs::select_point` 注入的 eval 里**内联了同一套公式**
+/// （居中摆放 + 同样的 clamp），但参数（`SEAL_W` / `SEAL_H` / 页尺寸）
+/// 全部由 Rust 传入，不硬编码任何数值。
+///
+/// **改这里的夹取规则时，务必同步 JS 那一份**，否则夹取行为出现分歧：
+/// 幽灵章画到页外，真实章却落在页内。
+pub fn compute_seal_rect(cx_norm: f64, cy_norm: f64, page_w: f64, page_h: f64) -> (f64, f64) {
+    let cx = cx_norm * page_w;
+    let cy = cy_norm * page_h;
+    (
+        (cx - SEAL_W / 2.0).clamp(0.0, (page_w - SEAL_W).max(0.0)),
+        (cy - SEAL_H / 2.0).clamp(0.0, (page_h - SEAL_H).max(0.0)),
+    )
+}
+
 /// 印章引擎 — 管理印章的嵌入、位置计算、骑缝章分割
 pub struct SealEngine;
 
@@ -85,9 +116,6 @@ impl SealEngine {
         let x_raw = parts[1].parse::<f64>().unwrap_or(0.0);
         let y_raw = parts[4].parse::<f64>().unwrap_or(0.0);
 
-        const SEAL_W: f64 = 120.0; // 印章宽度 (PDF 点, 约 42mm)
-        const SEAL_H: f64 = 120.0; // 印章高度
-
         // 使用该页实际尺寸（横向页为 841.9×595.3，不能写死 595×842）
         let (page_w, page_h) = page_sizes
             .get(page as usize)
@@ -95,11 +123,13 @@ impl SealEngine {
             .unwrap_or((595.0, 842.0));
 
         // 传进来的 x_raw/y_raw 是鼠标点击点，按"点击点 = 印章中心"换算左上角，
-        // 并夹在页面内避免印章越界。
-        let center_x = x_raw / 50000.0 * page_w;
-        let center_y = y_raw / 50000.0 * page_h;
-        let x_pt = (center_x - SEAL_W / 2.0).clamp(0.0, (page_w - SEAL_W).max(0.0));
-        let y_pt = (center_y - SEAL_H / 2.0).clamp(0.0, (page_h - SEAL_H).max(0.0));
+        // 并夹在页面内避免印章越界。公式与幽灵章预览共用（见 `compute_seal_rect`）。
+        let (x_pt, y_pt) = compute_seal_rect(
+            x_raw / 50000.0,
+            y_raw / 50000.0,
+            page_w,
+            page_h,
+        );
 
         let seal = PlacedSeal {
             id: placed_seals.len(),

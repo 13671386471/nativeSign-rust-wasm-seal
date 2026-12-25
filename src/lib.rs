@@ -1359,17 +1359,63 @@ pub fn set_show_def_menu(show: i32) {
 /// **连续落章**：左键每点一次落一枚章，落章模式**保持**，直到右键才结束。
 /// 结束的判定放在 contextmenu 上，因此这里挂的是常驻监听（不是 once），
 /// 每次点击都会先 ExitSelectPoint 的老逻辑是错误的（那样只能落一枚）。
+///
+/// # 印章跟手（跟随鼠标的半透明印章预览）
+///
+/// 进入落章模式后，印章图片以 `opacity:.7` 跟着鼠标走，用户能看清落点再点。
+/// 没有它，用户只能盲点，而落章是**落即嵌入、不可撤销**的，点偏了只能重来。
+///
+/// > 名字叫「印章跟手」而不是「幽灵章」：项目里「幽灵章」已被两处占用 ——
+/// > ① `AddSeal` 成功但嵌入失败的脏状态（见 `rollback_unembedded_seals`）；
+/// > ② OFD 封口签名缺 `Type` 被误读成落章而凭空画出的章。同一个词三个含义，
+/// > 翻笔记时极易搞混，所以这里一律用「印章跟手」。
+///
+/// ## 为什么放在 Rust 侧而不是 `index.html`
+///
+/// 不是因为性能 —— WASM 改 DOM 也是走 `eval` 注入 JS，两者跑的都是浏览器
+/// JS 引擎，速度完全一样。理由是**防偏**：
+///
+/// 1. **尺寸唯一来源**：`SEAL_W` / `SEAL_H` 是 `seal.rs` 的模块级常量，
+///    这里由 `format` 注入 JS，JS 一个数值都不硬编码。放前端就得多写一份
+///    120 —— 将来改尺寸，跟手的章还停在旧值，预览位置与落章位置就会差一截。
+/// 2. **夹取规则同源**：靠页边落章时 `compute_seal_rect` 会把章顶回页内，
+///    JS 侧内联了同一套 clamp。跟手的章不做夹取的话会画到页外去。
+/// 3. **生命周期同步**：跟手的起停绑死在 `select_point` / `exit_select_point`，
+///    不依赖前端记得调清理函数。右键 / Esc / 取消按钮 / 落章失败四条退出路径
+///    最终都走到 `exit_select_point`，不会漏。
+///
+/// ## 顺带修正：`__wasm_current_page` 改为鼠标实际命中的页
+///
+/// 原来这个变量由 `index.html` 的滚动同步维护，但**落章模式下滚动同步被跳过**
+/// （`if (S.selecting) return`），所以落章时它可能停在旧页。于是用户在
+/// 第 3 页点，`SelectPoint` 却按第 1 页找 canvas，坐标换算成负值后被 clamp 到 0，
+/// 章落在第 1 页左上角。这里在 mousemove 命中 canvas 时直接写回真实页码。
 #[wasm_bindgen]
 pub async fn select_point(seal_image: &str) {
     let _cursor_url = seal::SealEngine::prepare_seal_cursor(seal_image);
 
-    with_engine(|engine| {
+    // 页尺寸（pt）与印章尺寸必须**从 Rust 取**，不能在 JS 里写死。
+    // 页尺寸用 JSON 传过去，JS 侧按 canvas 显示宽 / page_w 算缩放比。
+    let (sizes_json, seal_w, seal_h) = with_engine(|engine| {
         let _ = engine.render.set_pointer_events(true);
+        (
+            serde_json::to_string(&engine.doc.state.page_sizes)
+                .unwrap_or_else(|_| "[]".to_string()),
+            seal::SEAL_W,
+            seal::SEAL_H,
+        )
     });
+
+    // 印章图片是 dataUrl，含 / + = 等字符，必须走 JSON 转义才能安全嵌进 JS 字面量
+    let seal_img_json = serde_json::to_string(seal_image).unwrap_or_else(|_| "\"\"".to_string());
 
     // 挂两路监听：
     //   click       —— 继续落章，不退出模式
     //   contextmenu —— 结束落章模式（右键），清理监听并恢复光标
+    //   mousemove   —— 印章跟手（rAF 节流）
+    //
+    // ⚠️ 这段 JS 用 `__XXX__` 占位符而不是 `format!`：raw string 里全是 `{}`，
+    //    走 format! 要把每个花括号都写成 `{{}}`，可读性会烂掉。
     let js = r#"
     (function() {
         var screen = document.getElementById('screen');
@@ -1383,6 +1429,19 @@ pub async fn select_point(seal_image: &str) {
         if (window.__wasm_select_point_cancel) {
             screen.removeEventListener('contextmenu', window.__wasm_select_point_cancel);
             window.__wasm_select_point_cancel = null;
+        }
+        if (window.__wasm_follow_handler) {
+            screen.removeEventListener('mousemove', window.__wasm_follow_handler);
+            window.__wasm_follow_handler = null;
+        }
+        if (window.__wasm_follow_leave) {
+            screen.removeEventListener('mouseleave', window.__wasm_follow_leave);
+            window.removeEventListener('blur', window.__wasm_follow_leave);
+            window.__wasm_follow_leave = null;
+        }
+        if (window.__wasm_follow_invalidate) {
+            window.removeEventListener('resize', window.__wasm_follow_invalidate);
+            window.__wasm_follow_invalidate = null;
         }
 
         // 左键：落一枚章后**留在**落章模式，可继续点
@@ -1410,15 +1469,195 @@ pub async fn select_point(seal_image: &str) {
         screen.addEventListener('contextmenu', window.__wasm_select_point_cancel);
 
         screen.style.cursor = 'crosshair';
+
+        // 全局记一份鼠标坐标（只存两个数，不算任何东西，开销可忽略）。
+        // 目的是冷启动：`select_point` 进来那一刻拿不到事件对象，只能靠这个。
+        // 用命名句柄做幂等注册，重复调用不会叠加监听。
+        if (!window.__wasm_mouse_tracker) {
+            window.__wasm_mouse_tracker = function(e) {
+                window.__wasm_last_mx = e.clientX;
+                window.__wasm_last_my = e.clientY;
+            };
+            document.addEventListener('mousemove', window.__wasm_mouse_tracker, { passive: true });
+        }
+
+        // ============================================================
+        // 印章跟手 —— 半透明印章跟随鼠标
+        // ============================================================
+        var SIZES = __SIZES__;        // [[w,h],...] 每页 pt 尺寸
+        var SEAL_W = __SEAL_W__;      // pt，与 Rust seal::SEAL_W 同源
+        var SEAL_H = __SEAL_H__;
+        var SEAL_IMG = __SEAL_IMG__;  // dataUrl
+
+        var follow = document.getElementById('sealFollow');
+        if (!follow) {
+            follow = document.createElement('img');
+            follow.id = 'sealFollow';
+            follow.className = 'seal-follow';
+            follow.alt = '';
+            follow.draggable = false;
+            screen.appendChild(follow);
+        }
+        follow.src = SEAL_IMG;
+
+        // ============================================================
+        // 页矩形测量 —— 纯数学命中测试
+        // ============================================================
+        //
+        // ⚠️ 刻意**不用** `document.elementFromPoint`。
+        //    实测它会命中盖在 canvas 之上的 `#emptyState`（`.empty`）以及
+        //    `#sealOverlay` 里的页角角标 `.page-flag`，而不是 canvas 本身 ——
+        //    于是鼠标明明在页上，印章跟手却不显示。加一堆 closest 兜底也治不好，
+        //    因为覆盖层结构随时会变。
+        //
+        // 改用 canvas 的 `offsetLeft/offsetTop/offsetWidth/offsetHeight`：
+        //   · 这些是**布局缓存值**，读它不触发强制布局（不像 getBoundingClientRect）
+        //   · 相对 `#screen`（canvas 的 offsetParent），滚动时不变
+        //   · 68 页文档下每帧只是 68 次数字比较，命中测试是纯计算
+        //
+        // 唯一的每帧布局读取是 `screen.getBoundingClientRect()` 一次 —— 必须的，
+        // 因为要把 clientX/clientY 换算到 #screen 坐标系。
+        var PAGES = null;
+
+        function measurePages() {
+            var cs = screen.querySelectorAll('canvas[data-page]');
+            var out = [];
+            for (var i = 0; i < cs.length; i++) {
+                var c = cs[i];
+                // 未渲染的占位 canvas 是 1×1，跳过它（那一页还看不见，落不了章）
+                if (!c.offsetWidth || !c.offsetHeight) continue;
+                out.push({
+                    page: parseInt(c.getAttribute('data-page'), 10) || 0,
+                    l: c.offsetLeft, t: c.offsetTop,
+                    w: c.offsetWidth, h: c.offsetHeight
+                });
+            }
+            return out;
+        }
+
+        var mx = 0, my = 0, raf = 0;
+
+        function update() {
+            raf = 0;
+            if (!follow) return;
+
+            // 每帧只读一次 #screen 的矩形（唯一的布局读取）
+            var sr = screen.getBoundingClientRect();
+            // 鼠标换算到 #screen 坐标系（相对内容原点，不受滚动影响）
+            var lx = mx - sr.left;
+            var ly = my - sr.top;
+
+            // 几何缓存可能过期（缩放/换文档/重排），命中失败时重建一次
+            if (!PAGES) PAGES = measurePages();
+            var hitPage = null;
+            for (var i = 0; i < PAGES.length; i++) {
+                var pg = PAGES[i];
+                if (lx >= pg.l && lx <= pg.l + pg.w && ly >= pg.t && ly <= pg.t + pg.h) {
+                    hitPage = pg;
+                    break;
+                }
+            }
+            if (!hitPage) {
+                // 缓存可能过期：重建一次再试
+                PAGES = measurePages();
+                for (var j = 0; j < PAGES.length; j++) {
+                    var pj = PAGES[j];
+                    if (lx >= pj.l && lx <= pj.l + pj.w && ly >= pj.t && ly <= pj.t + pj.h) {
+                        hitPage = pj;
+                        break;
+                    }
+                }
+            }
+            if (!hitPage) {
+                // 落在页缝 / 页面外 → 不显示。那个位置点下去落不了章，显示印章跟手是骗人。
+                follow.style.display = 'none';
+                return;
+            }
+
+            var page = hitPage.page;
+            // 页码写回真实命中值：修掉「落章模式下滑动同步被跳过」导致的页错位
+            if (page !== window.__wasm_current_page) {
+                window.__wasm_current_page = page;
+            }
+
+            var sz = SIZES[page] || [595, 842];
+            var pw = sz[0] || 595;
+            var ph = sz[1] || 842;
+
+            // 鼠标在页内的 pt 坐标 = 章中心
+            var cxp = (lx - hitPage.l) / hitPage.w * pw;
+            var cyp = (ly - hitPage.t) / hitPage.h * ph;
+
+            // ⚠️ 与 Rust `seal::compute_seal_rect` 同一套夹取：
+            //    左上角 = 中心 - 半章，夹在 [0, 页尺寸-章尺寸]。
+            //    不夹的话靠页边时印章跟手会画到页外，而真实章被顶回页内 —— 所见非所得。
+            var sx = Math.min(Math.max(cxp - SEAL_W / 2, 0), Math.max(pw - SEAL_W, 0));
+            var sy = Math.min(Math.max(cyp - SEAL_H / 2, 0), Math.max(ph - SEAL_H, 0));
+
+            // pt → CSS px
+            var kx = hitPage.w / pw;
+            var ky = hitPage.h / ph;
+
+            follow.style.width = (SEAL_W * kx) + 'px';
+            follow.style.height = (SEAL_H * ky) + 'px';
+            // translate3d 走合成层，不触发重排
+            follow.style.transform =
+                'translate3d(' + (hitPage.l + sx * kx) + 'px,' + (hitPage.t + sy * ky) + 'px,0)';
+            follow.style.display = 'block';
+        }
+
+        window.__wasm_follow_handler = function(e) {
+            mx = e.clientX;
+            my = e.clientY;
+            // mousemove 一帧可能来好几次，用 rAF 合并成每帧最多算一次
+            if (!raf) raf = requestAnimationFrame(update);
+        };
+        screen.addEventListener('mousemove', window.__wasm_follow_handler);
+
+        // 缩放 / 窗口尺寸变化 → 版面重排，offset 缓存必须失效。
+        // 这两个事件低频，直接置空比每帧比对便宜。
+        window.__wasm_follow_invalidate = function() { PAGES = null; };
+        window.addEventListener('resize', window.__wasm_follow_invalidate);
+
+        // 【冷启动】用户刚点完「确认落章」，鼠标还没动过 —— 此时也要让章立刻出现，
+        // 否则要挪一下鼠标才看到，等于又把反馈丢了。
+        // 优先用「最近一次已知的鼠标位置」（mousemove 监听可能被前一轮清理掉了），
+        // 没有就退到视口中心；两者都落不到页上时 update 会自动隐藏。
+        var seedX = window.__wasm_last_mx;
+        var seedY = window.__wasm_last_my;
+        if (typeof seedX !== 'number' || typeof seedY !== 'number') {
+            seedX = window.innerWidth / 2;
+            seedY = window.innerHeight / 2;
+        }
+        mx = seedX;
+        my = seedY;
+        update();
+
+        // 鼠标离开文档区 / 窗口失焦 → 隐藏。
+        window.__wasm_follow_leave = function() {
+            if (raf) { cancelAnimationFrame(raf); raf = 0; }
+            if (follow) follow.style.display = 'none';
+        };
+        screen.addEventListener('mouseleave', window.__wasm_follow_leave);
+        window.addEventListener('blur', window.__wasm_follow_leave);
     })()
-    "#;
-    js_sys::eval(js).ok();
+    "#
+    .replace("__SIZES__", &sizes_json)
+    .replace("__SEAL_W__", &seal_w.to_string())
+    .replace("__SEAL_H__", &seal_h.to_string())
+    .replace("__SEAL_IMG__", &seal_img_json);
+
+    js_sys::eval(&js).ok();
 }
 
 /// 退出落章选择模式
 ///
-/// 必须把 click 与 contextmenu 两路监听**都**清掉，并把 `__wasm_select_point_cancel`
-/// 置空。只清 click 会让右键监听残留，下次进入落章模式时一按右键就误退出。
+/// 必须把 click / contextmenu / mousemove / mouseleave / blur 五路监听**都**清掉，
+/// 并把 `__wasm_select_point_cancel` 等句柄置空。只清 click 会让右键监听残留，
+/// 下次进入落章模式时一按右键就误退出。
+///
+/// 印章跟手的清理也放在这里 —— 右键 / Esc / 取消按钮 / 落章失败四条退出路径
+/// 最终都走到本函数，所以只需要这一个出口，前端不必记着调清理函数。
 #[wasm_bindgen]
 pub fn exit_select_point() {
     with_engine(|engine| {
@@ -1436,7 +1675,21 @@ pub fn exit_select_point() {
             if (screen) screen.removeEventListener('contextmenu', window.__wasm_select_point_cancel);
             window.__wasm_select_point_cancel = null;
         }
-    })()
+        if (window.__wasm_follow_handler) {
+            if (screen) screen.removeEventListener('mousemove', window.__wasm_follow_handler);
+            window.__wasm_follow_handler = null;
+        }
+        if (window.__wasm_follow_leave) {
+            if (screen) screen.removeEventListener('mouseleave', window.__wasm_follow_leave);
+            window.removeEventListener('blur', window.__wasm_follow_leave);
+            window.__wasm_follow_leave = null;
+        }
+        if (window.__wasm_follow_invalidate) {
+            window.removeEventListener('resize', window.__wasm_follow_invalidate);
+            window.__wasm_follow_invalidate = null;
+        }
+        var follow = document.getElementById('sealFollow');
+        if (follow) follow.style.display = 'none';    })()
     "#;
     js_sys::eval(js).ok();
 }
