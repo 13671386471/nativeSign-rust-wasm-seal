@@ -1107,17 +1107,83 @@ impl DocumentEngine {
             return self.verify_ofd_seal_at(i);
         }
 
-        let (br, pkcs7) = match (&seal.byte_range, &seal.pkcs7) {
-            (Some(b), Some(p)) if seal.signed && !b.is_empty() && !p.is_empty() => (b, p),
-            _ => return serde_json::json!({ "available": false }).to_string(),
+        if !seal.signed {
+            return serde_json::json!({ "available": false }).to_string();
+        }
+
+        // ## 统一验签数据源：只对当前 `raw_data`（即将导出的字节）验签
+        //
+        // 早期这里优先用 `original_data`（字体预处理前的快照）。那会带来一个
+        // 致命错位：**导出/保存的是 `raw_data`，验的却是 `original_data`**——
+        // 两份不是同一串字节，旧快照验过不代表导出的文件没被改。
+        // 现在 `original_data` 只供文本搜索使用（engine.rs search_text/search_compute），
+        // 验签永远面对当前字节。
+        let data: &[u8] = &self.state.raw_data;
+        if data.is_empty() {
+            return serde_json::json!({
+                "available": false,
+                "error": "文档字节为空，无法验签"
+            })
+            .to_string();
+        }
+
+        // ## 从当前 PDF 字节重读签名，不单信内存缓存
+        //
+        // `seal.byte_range` / `seal.pkcs7` 是落章/保存时缓存在章对象上的值。
+        // 若文件后来被改过（替换 /Contents、改 /ByteRange、摘掉 /Annots），
+        // 缓存里仍是旧的好值 —— 顺着缓存验就会「拿旧签名验出没问题」。
+        // 这里一律重新解析当前字节里的 /ByteRange 与 /Contents。
+        let sigs = crate::pdf_verify::collect_pdf_signatures(data);
+        let cov = crate::pdf_verify::coverage(data.len(), &sigs);
+
+        // 定位「当前这枚章」对应的签名记录：
+        // 1. 本次会话新落的章：embed 时写死 /T = SigSeal_{seal.id}
+        // 2. 从文件载入的章：seal_info.seal_id 就是载入时读到的 /T
+        // 3. 再不行按保存时记下的 ByteRange 找（只用于定位，不用其值验签）
+        // 4. 最后按页注释遍历顺序的下标兜底
+        let want_t = format!("SigSeal_{}", seal.id);
+        let rec_idx = sigs
+            .iter()
+            .position(|r| r.field_name == want_t)
+            .or_else(|| {
+                let name = seal.seal_info.seal_id.as_str();
+                if name.is_empty() {
+                    None
+                } else {
+                    sigs.iter().position(|r| r.field_name == name)
+                }
+            })
+            .or_else(|| {
+                let br = seal.byte_range.as_ref()?;
+                sigs.iter().position(|r| &r.byte_range == br)
+            })
+            .or_else(|| if i < sigs.len() { Some(i) } else { None });
+
+        let rec = match rec_idx {
+            Some(k) => &sigs[k],
+            None => {
+                return serde_json::json!({
+                    "available": false,
+                    "digest_checked": false,
+                    "signature_checked": false,
+                    "covers_to_eof": cov.covers_to_eof,
+                    "tail_uncovered_bytes": cov.tail_uncovered_bytes,
+                    "is_last_signature": false,
+                    "total_signatures": cov.total_signatures,
+                    "file_len": data.len(),
+                    "signature_source": "pdf",
+                    "error": "当前 PDF 中未找到该签章对应的签名对象（可能已被移除）"
+                })
+                .to_string();
+            }
         };
-        // ByteRange 偏移基于签名时的原始文件字节；预处理过则必须用 original_data
-        let data: &[u8] = if !self.state.original_data.is_empty() {
-            &self.state.original_data
-        } else {
-            &self.state.raw_data
-        };
-        let out = crate::pdf_verify::verify(data, br, pkcs7);
+
+        let rec_end = rec.covered_end().unwrap_or(0);
+        // 只有「覆盖终点等于全文件最大值」的那一枚才是最后一签；
+        // 前面的章 end < file_len 是正常的续签增量，不据此判篡改。
+        let is_last = cov.total_signatures > 0 && rec_end == cov.max_covered_end;
+
+        let out = crate::pdf_verify::verify(data, &rec.byte_range, &rec.contents);
         serde_json::json!({
             "available": true,
             "digest_ok": out.digest_ok,
@@ -1130,6 +1196,15 @@ impl DocumentEngine {
             "digest_checked": out.digest_checked,
             "signature_checked": out.signature_checked,
             "format": out.format,
+            // coversToEof：最后一个签名是否覆盖到文件尾；尾部字符串（N 字节）
+            // 没有被任何签名罩住 → 签后追加的增量可以改写显示内容。
+            "covers_to_eof": cov.covers_to_eof,
+            "tail_uncovered_bytes": cov.tail_uncovered_bytes,
+            "is_last_signature": is_last,
+            "total_signatures": cov.total_signatures,
+            "covered_end": rec_end,
+            "file_len": data.len(),
+            "signature_source": "pdf",
             "error": out.error,
         })
         .to_string()
@@ -1182,56 +1257,10 @@ impl DocumentEngine {
         // `ofd_seals::parse_builtin_seals` 完全一致，索引才对得上。
         let dirs = crate::ofd_verify::list_visual_sign_dirs(&files);
         if dirs.is_empty() {
-            // 兜底：若 raw_data 还是签署前的包（例如引擎刚载入、尚未签署），
-            // 再试一次 original_data —— 让它至少能报出"没有签名"而不是空。
-            let alt = if !self.state.original_data.is_empty() {
-                unzip_all(&self.state.original_data).ok()
-            } else {
-                None
-            };
-            let alt_dirs = alt
-                .as_ref()
-                .map(|f| crate::ofd_verify::list_visual_sign_dirs(f))
-                .unwrap_or_default();
-            if alt_dirs.is_empty() {
-                return serde_json::json!({
-                    "available": false,
-                    "error": "包内没有找到任何签名（Signs/Sign_N）"
-                })
-                .to_string();
-            }
-            // 很少走到：说明签署后 raw_data 没更新，用旧包的数据验
-            let sign_dir = if seal_idx < alt_dirs.len() {
-                alt_dirs[seal_idx].1.clone()
-            } else {
-                alt_dirs.last().unwrap().1.clone()
-            };
-            let out = crate::ofd_verify::verify_ofd_signature(alt.as_ref().unwrap(), &sign_dir);
+            // 不再回退到 original_data：验签只面向当前 raw_data（即将导出的包）。
             return serde_json::json!({
-                "available": true,
-                "digest_ok": out.digest_ok,
-                "signature_ok": out.signature_ok,
-                "signedinfo_ok": out.signedinfo_ok,
-                "cert_present": out.cert_present,
-                "cert_valid_now": out.cert_valid_now,
-                "cert_not_after": out.cert_not_after,
-                "trust_status": out.trust_status,
-                "trust_path": out.trust_path,
-                "digest_checked": out.digest_checked,
-                "signature_checked": out.signature_checked,
-                "format": out.format,
-                "error": out.error,
-                "refs_total": out.refs_total,
-                "refs_matched": out.refs_matched,
-                "sign_dir": sign_dir,
-                "closure_present": out.closure_present,
-                "closure_id": out.closure_id,
-                "closure_verify_ok": out.closure_verify_ok,
-                "closure_checked": out.closure_checked,
-                "closure_error": out.closure_error,
-                "closure_note": out.closure_note,
-                "total_signatures": out.total_signatures,
-                "closure_sign_count": out.closure_sign_count,
+                "available": false,
+                "error": "包内没有找到任何签名（Signs/Sign_N）"
             })
             .to_string();
         }

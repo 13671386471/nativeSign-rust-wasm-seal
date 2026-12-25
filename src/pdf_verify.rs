@@ -3,8 +3,10 @@
 //! 校验内容：
 //! 1. ByteRange 内容摘要 == eContent（adbe.pkcs7.sha1 时 eContent 即摘要）
 //! 2. signedAttrs.messageDigest == 对 eContent（或内容）的摘要
-//! 3. RSA PKCS#1 v1.5 验签（signedAttrs 或内容）
+//! 3. RSA PKCS#1 v1.5 / SM2 签名验签（signedAttrs 或内容）
 //! 4. 签名证书有效期
+//! 5. coversToEof：重新从 PDF 字节收集全部签名的 /ByteRange，判断最后一个
+//!    签名的覆盖终点是否等于当前文件长度（文件尾部有没有未签字节）
 //!
 //! 说明：不做证书链信任校验（无内置信任列表），只校验签名与证书有效期。
 
@@ -20,6 +22,8 @@ const OID_MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x
 const OID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_SM3: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x11];
+/// id-ecPublicKey（SubjectPublicKeyInfo 算法标识）
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 
 #[derive(Default)]
 pub struct VerifyOutcome {
@@ -35,11 +39,221 @@ pub struct VerifyOutcome {
     pub trust_path: Vec<String>,
     /// 是否实际完成了摘要校验（算法不支持时为 false，不能据此判"已修改"）
     pub digest_checked: bool,
-    /// 是否实际完成了签名校验（SM2/ECDSA 暂不支持）
+    /// 是否实际完成了签名校验
     pub signature_checked: bool,
     /// 签名容器格式：cms / gm
     pub format: String,
     pub error: Option<String>,
+}
+
+/// 从 PDF 字节里读到的单条签名（/ByteRange + /Contents）
+///
+/// 验签时必须用**当前文件字节**重新收集这些信息，而不是信内存里章对象
+/// 缓存的 `byte_range` / `pkcs7` —— 缓存可能是保存那一刻的旧值。
+#[derive(Clone, Debug)]
+pub struct PdfSigRecord {
+    /// 签名字段名（Widget 的 /T，或签名字典自身的 /T）
+    pub field_name: String,
+    /// /ByteRange 四元组 [off1, len1, off2, len2]
+    pub byte_range: Vec<i64>,
+    /// /Contents 原始字节（PKCS#7 / 国密容器）
+    pub contents: Vec<u8>,
+}
+
+impl PdfSigRecord {
+    /// 该签名的 ByteRange 覆盖到的文件位置（off2 + len2）
+    pub fn covered_end(&self) -> Option<u64> {
+        if self.byte_range.len() != 4 || self.byte_range.iter().any(|&v| v < 0) {
+            return None;
+        }
+        Some((self.byte_range[2] as u64).saturating_add(self.byte_range[3] as u64))
+    }
+}
+
+/// 全文件签名对文件尾的覆盖情况（coversToEof）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PdfCoverage {
+    /// 文档中能找到合法 ByteRange 的签名条数
+    pub total_signatures: usize,
+    /// 所有签名 ByteRange 覆盖终点的最大值（即最后一个签名的覆盖终点）
+    pub max_covered_end: u64,
+    /// 最后一个签名是否正好覆盖到文件尾
+    pub covers_to_eof: bool,
+    /// 文件尾部未被任何签名覆盖的字节数
+    pub tail_uncovered_bytes: u64,
+}
+
+fn resolve_pdf_obj<'a>(pdf: &'a lopdf::Document, obj: &'a lopdf::Object) -> Option<&'a lopdf::Object> {
+    match obj {
+        lopdf::Object::Reference(id) => pdf.get_object(*id).ok(),
+        other => Some(other),
+    }
+}
+
+/// 从一个签名字典读取 /ByteRange + /Contents（解析失败返回 None）
+fn record_from_dict(
+    pdf: &lopdf::Document,
+    dict: &lopdf::Dictionary,
+    fallback_name: &str,
+) -> Option<PdfSigRecord> {
+    let br_obj = resolve_pdf_obj(pdf, dict.get(b"ByteRange").ok()?)?;
+    let arr = br_obj.as_array().ok()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let mut byte_range = Vec::with_capacity(4);
+    for o in arr {
+        let v = match o {
+            lopdf::Object::Integer(i) => *i,
+            lopdf::Object::Real(f) => *f as i64,
+            _ => return None,
+        };
+        byte_range.push(v);
+    }
+    let c_obj = resolve_pdf_obj(pdf, dict.get(b"Contents").ok()?)?;
+    let contents = match c_obj {
+        lopdf::Object::String(b, _) => b.clone(),
+        _ => return None,
+    };
+    let field_name = dict
+        .get(b"T")
+        .ok()
+        .and_then(|o| resolve_pdf_obj(pdf, o))
+        .and_then(|o| o.as_string().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.to_string());
+    Some(PdfSigRecord {
+        field_name,
+        byte_range,
+        contents,
+    })
+}
+
+/// 从当前 PDF 字节重新收集全部签名记录
+///
+/// 顺序规则：
+/// 1. 先按页 /Annots 顺序遍历（与 `engine::parse_signatures_from_doc` 一致），
+///    读 Widget `/V` 指向的签名字典；
+/// 2. 再扫描全文件里未挂在注释上的孤儿签名对象（含 /ByteRange 与 /Contents），
+///    防止有人把签名对象从 /Annots 摘掉后仍留在文件里。
+pub fn collect_pdf_signatures(pdf_bytes: &[u8]) -> Vec<PdfSigRecord> {
+    let pdf = match lopdf::Document::load_mem(pdf_bytes) {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<PdfSigRecord> = Vec::new();
+    let mut seen: Vec<lopdf::ObjectId> = Vec::new();
+
+    let page_ids: Vec<lopdf::ObjectId> = pdf.get_pages().into_values().collect();
+    for page_id in page_ids {
+        let page_obj = match pdf.get_object(page_id) {
+            Ok(o) => o,
+            Err(_) => continue,
+        };
+        let page_dict = match page_obj.as_dict() {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let annots_obj = match page_dict
+            .get(b"Annots")
+            .ok()
+            .and_then(|o| resolve_pdf_obj(&pdf, o))
+        {
+            Some(o) => o,
+            None => continue,
+        };
+        let annots = match annots_obj.as_array() {
+            Ok(a) => a,
+            Err(_) => continue,
+        };
+        for item in annots {
+            let (annot_opt, _annot_id) = match item {
+                lopdf::Object::Reference(id) => (pdf.get_object(*id).ok(), Some(*id)),
+                other => (Some(other), None),
+            };
+            let annot_dict = match annot_opt.and_then(|o| o.as_dict().ok()) {
+                Some(d) => d,
+                None => continue,
+            };
+            let annot_name = annot_dict
+                .get(b"T")
+                .ok()
+                .and_then(|o| resolve_pdf_obj(&pdf, o))
+                .and_then(|o| o.as_string().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let v_obj = match annot_dict.get(b"V").ok() {
+                Some(v) => v,
+                None => continue,
+            };
+            let (v_opt, v_id) = match v_obj {
+                lopdf::Object::Reference(id) => (pdf.get_object(*id).ok(), Some(*id)),
+                other => (Some(other), None),
+            };
+            let v_dict = match v_opt.and_then(|o| o.as_dict().ok()) {
+                Some(d) => d,
+                None => continue,
+            };
+            if let Some(id) = v_id {
+                if seen.contains(&id) {
+                    continue;
+                }
+            }
+            if let Some(rec) = record_from_dict(&pdf, v_dict, &annot_name) {
+                if let Some(id) = v_id {
+                    seen.push(id);
+                }
+                out.push(rec);
+            }
+        }
+    }
+
+    for (id, obj) in pdf.objects.iter() {
+        if seen.contains(id) {
+            continue;
+        }
+        let dict = match obj.as_dict() {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if dict.get(b"ByteRange").is_err() || dict.get(b"Contents").is_err() {
+            continue;
+        }
+        if let Some(rec) = record_from_dict(&pdf, dict, "") {
+            seen.push(*id);
+            out.push(rec);
+        }
+    }
+
+    out
+}
+
+/// 根据文件长度与全部签名记录，计算 coversToEof 与尾部未覆盖字节数
+///
+/// 口径：按覆盖终点（`ByteRange[2] + ByteRange[3]`）取最大值（即最后一个签名），
+/// 它 == 文件长度才算「覆盖到文件尾」。非最后签名的终点小于文件长度是正常的
+/// （后面还有续签的增量），不能据此判篡改。
+pub fn coverage(pdf_len: usize, sigs: &[PdfSigRecord]) -> PdfCoverage {
+    let mut max_end = 0u64;
+    let mut count = 0usize;
+    for s in sigs {
+        if let Some(end) = s.covered_end() {
+            count += 1;
+            if end > max_end {
+                max_end = end;
+            }
+        }
+    }
+    let len = pdf_len as u64;
+    let covers = count > 0 && max_end == len;
+    let tail = if count == 0 || max_end >= len { 0 } else { len - max_end };
+    PdfCoverage {
+        total_signatures: count,
+        max_covered_end: max_end,
+        covers_to_eof: covers,
+        tail_uncovered_bytes: tail,
+    }
 }
 
 fn fmt_stamp(v: i64) -> String {
@@ -323,6 +537,36 @@ pub(crate) fn verify_rsa(spki: &[u8], msg: &[u8], sig: &[u8], digest_oid: &[u8])
     }
 }
 
+/// 从证书 SubjectPublicKeyInfo 里取出 65 字节非压缩 EC 点（0x04||X||Y）
+///
+/// SM2 曲线（sm2p256v1）与 NIST P-256 长度相同，直接按 SEC1 非压缩点交给
+/// `crypto::sm2_verify_with_pubkey`（其内部用 SM2 的 curve/ID 校验）。
+fn sm2_point_from_spki(spki_der: &[u8]) -> Option<Vec<u8>> {
+    let (seq, _) = read_tlv(spki_der, 0)?;
+    if seq.tag != 0x30 {
+        return None;
+    }
+    let ch = children(seq.content);
+    if ch.len() < 2 {
+        return None;
+    }
+    // AlgorithmIdentifier: SEQUENCE { OID id-ecPublicKey, 参数(SM2 曲线 OID) }
+    let alg = children(ch[0].content);
+    if !alg.is_empty() && oid_of(&alg[0]) != OID_EC_PUBLIC_KEY {
+        return None;
+    }
+    let bs = ch[1];
+    if bs.tag != 0x03 || bs.content.len() < 66 || bs.content[0] != 0 {
+        return None;
+    }
+    let pt = &bs.content[1..];
+    if pt.len() == 65 && pt[0] == 0x04 {
+        Some(pt.to_vec())
+    } else {
+        None
+    }
+}
+
 /// 对一份 PDF 的某个签名做验签
 pub fn verify(pdf: &[u8], byte_range: &[i64], contents: &[u8]) -> VerifyOutcome {
     let content = match extract_content(pdf, byte_range) {
@@ -447,12 +691,35 @@ fn verify_standard(content: &[u8], contents: &[u8]) -> Option<VerifyOutcome> {
             Some(sa) => to_der(&sa, Some(0x31)),
             None => md_target.clone(),
         };
-        // 目前仅支持 RSA 签名校验；SM2/ECDSA 标记为"未校验"
+        // 按摘要算法选择验签方式：
+        //  - SHA-1 / SHA-256 → RSA PKCS#1 v1.5
+        //  - SM3            → SM2（GM/T 0003-2012），公钥取自证书 SPKI 的 EC 点
+        // 其余（如 ECDSA）暂不支持，signature_checked 保持 false（不能据此判无效）
         let rsa_supported = digest_oid == OID_SHA1 || digest_oid == OID_SHA256;
-        out.signature_checked = rsa_supported;
-        out.signature_ok = rsa_supported && verify_rsa(&leaf.spki_der, &msg, sig.content, digest_oid);
-        if !rsa_supported {
-            out.error = Some("暂不支持该签名算法（SM2/ECDSA）".to_string());
+        if rsa_supported {
+            out.signature_checked = true;
+            out.signature_ok = verify_rsa(&leaf.spki_der, &msg, sig.content, digest_oid);
+        } else if digest_oid == OID_SM3 {
+            match sm2_point_from_spki(&leaf.spki_der) {
+                Some(pubkey) => {
+                    out.signature_checked = true;
+                    match crate::crypto::sm2_verify_with_pubkey(&msg, sig.content, &pubkey) {
+                        Ok(ok) => out.signature_ok = ok,
+                        Err(e) => {
+                            // 签名值本身不是合法 DER：按「签名无效」处理，但已完成校验
+                            out.signature_ok = false;
+                            out.error = Some(format!("SM2 签名值解析失败: {}", e));
+                        }
+                    }
+                }
+                None => {
+                    out.signature_checked = false;
+                    out.error = Some("证书公钥不含 SM2 曲线点，无法验签".to_string());
+                }
+            }
+        } else {
+            out.signature_checked = false;
+            out.error = Some("暂不支持该签名算法（非 RSA / SM2）".to_string());
         }
 
         let (st, path) = crate::trust::evaluate(&leaf, &bag);

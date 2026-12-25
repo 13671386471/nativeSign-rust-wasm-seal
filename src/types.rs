@@ -131,7 +131,8 @@ pub struct DocState {
     pub signed_count: u32,
     /// RAW 文档字节数据 (预处理后, 用于渲染/保存)
     pub raw_data: Vec<u8>,
-    /// 原始文档字节 (字体嵌入预处理之前; 供文本搜索使用, 避免解析内嵌字体后的超大 PDF)
+    /// 原始文档字节（字体嵌入预处理前；**仅供文本搜索使用**，避免解析内嵌字体后的超大 PDF。
+    /// 验签一律用 `raw_data`，不得用这里的旧快照）
     pub original_data: Vec<u8>,
     /// 印章列表 (已落章的)
     pub seals: Vec<PlacedSeal>,

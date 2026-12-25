@@ -2206,7 +2206,51 @@ pub fn preprocess_pdf_for_cjk(pdf_bytes: &[u8]) -> FontEmbedReport {
 }
 
 /// 同上，但复用调用方已解析好的文档（`load_file` 走这条路径，全程只解析一次 PDF）。
+/// 文档里是否已经含有数字签名（/Type /Sig 或带 /V 的 Widget /FT /Sig）
+///
+/// 字体预处理会重写对象与偏移；已签文档的 /ByteRange 指向原字节，
+/// 一旦被改写就全部失效 —— 等于打开文件时把签名篡改了。
+fn pdf_has_signature(doc: &Document) -> bool {
+    doc.objects.values().any(|o| {
+        let d = match o.as_dict() {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        let type_sig = d
+            .get(b"Type")
+            .ok()
+            .and_then(|x| x.as_name().ok())
+            .map(|b| b == b"Sig")
+            .unwrap_or(false);
+        let sig_widget = d
+            .get(b"FT")
+            .ok()
+            .and_then(|x| x.as_name().ok())
+            .map(|b| b == b"Sig")
+            .unwrap_or(false)
+            && d.get(b"V").is_ok();
+        type_sig || sig_widget
+    })
+}
+
 pub fn preprocess_pdf_for_cjk_with_doc(doc: Document, pdf_bytes: &[u8]) -> FontEmbedReport {
+    // ⚠️ 已含签名的 PDF 禁止字体预处理改写字节。
+    //
+    // 验签现在统一面对当前 raw_data（即将导出的字节）。字体嵌入会重排/
+    // 重写对象并改变文件长度与偏移，原签名的 /ByteRange 立刻对不上；
+    // 若在这里改写，一份刚打开、尚未有任何操作的已签文件就会验签失败。
+    // 已签字节必须逐字节保持原样。
+    if pdf_has_signature(&doc) {
+        web_sys::console::log_1(
+            &"[font_embed] 文档已含签名，跳过字体嵌入以保持已签字节不变".into(),
+        );
+        let embedded_names = collect_embedded_font_names_from_doc(&doc);
+        return FontEmbedReport {
+            data: pdf_bytes.to_vec(),
+            embedded_names,
+        };
+    }
+
     let font_bytes = crate::font_provider::get_registered_font("notosanssc")
         .or_else(|| crate::font_provider::get_registered_font("song"))
         .or_else(|| crate::font_provider::get_registered_font("stsong-light"))

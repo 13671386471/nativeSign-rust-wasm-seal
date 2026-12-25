@@ -1,7 +1,8 @@
 # rust-wasm-seal 项目笔记
 
-点聚版式文档签章引擎（Rust WASM），PDF / OFD 双格式。核心：`engine.rs` `render.rs`
-`seal.rs` `sign.rs` `ofd_sign.rs` `ofd_seals.rs` `ofd_verify.rs` `ses.rs` `pkcs7.rs`
+点聚版式文档签章引擎（Rust WASM），PDF / OFD 双格式。
+`engine.rs` `render.rs` `seal.rs` `sign.rs` `ofd_sign.rs` `ofd_seals.rs` `ofd_verify.rs`
+`pdf_verify.rs` `ses.rs` `pkcs7.rs` `crypto.rs`
 
 > 踩坑过程见当日日志；本文只留改代码前的硬约束。
 
@@ -9,7 +10,7 @@
 `wasm-pack build --target web --out-dir pkg --out-name dianju_wasm_seal`（验证用
 `--target nodejs --out-dir pkg_node`）。全量 ~7min，增量 ~1min；改 `.rs` 必须重建 pkg。
 静态服务 `python -m http.server 8123 --bind 127.0.0.1`。
-- ⚠️ **本机原生 Rust 测试不可用**（缺 dlltool）→ 一律走 `--target nodejs` / wasm 实测
+- ⚠️ **本机原生 Rust 测试不可用**（缺 dlltool）→ 一律 `--target nodejs` / wasm 实测
 - 初始化：`pdfium-ready` → 加载 pkg js → `initialize_pdfium_render()`（`local_wasm_module`
   必须是 **wasm-bindgen 模块对象**）→ 注册中文字体 → `warmup_crypto()`（**先于**
   `init_application()`）
@@ -23,8 +24,8 @@ Rust 端 `preprocess_pdf_for_cjk()` 预嵌入 NotoSansSC 并改内容流字符�
 - ⚠️ **`ccall` 调未导出函数会永久毒化 PDFium**（只导出 `_FPDF_SetSystemFontInfo`）
 
 ## 国密（SM2/SM3/SM4）
-**SM2 用 RustCrypto `sm2 = "0.13"`**，已弃 libsm（`g_table()` 8192 次点乘 wasm 实测 **8483ms**
-= 「首次落章卡 8 秒」根因）。libsm 仅留 SM3/SM4；RSA 仍假实现。
+**SM2 用 RustCrypto `sm2 = "0.13"`**，已弃 libsm（`g_table()` 8192 次点乘 wasm 实测
+**8483ms** = 「首次落章卡 8 秒」根因）。libsm 仅留 SM3/SM4；RSA 仍假实现。
 - `to_bytes()` 是 64B 裸 r‖s，对外契约 **DER SEQUENCE{r,s}**（`crypto.rs` 转）
 - 必须 `RandomizedSigner::try_sign_with_rng(&mut OsRng, data)`；distid `"1234567812345678"`
 - ⚠️ **`mock_data/mock_ec_cert.der` 是 P-256 + ecdsa-with-SHA256，不是 SM2！**
@@ -42,18 +43,28 @@ Rust 端 `preprocess_pdf_for_cjk()` 预嵌入 NotoSansSC 并改内容流字符�
 5. `SIGNATURE_CONTENTS_SIZE` = **12288**（6KB）；实测 PDF 1570B / OFD 2738B
 
 ## ✅ 每枚章一次嵌入（α 方案，不要再改）
-`index.html` 全文**只有一处** `EmbedSignatures()`（`window.SelectPoint` 内）：每点左键 →
+`index.html` 全文**只有一处** `EmbedSignatures()`（`Window.SelectPoint` 内）：每点左键 →
 落 1 枚 → 立刻单独嵌入 = **n 枚章 n 个增量版本**，`%%EOF` 严格 +1。
 - **教训：不要用自造脚本产物推断产品行为**，验证走真实入口（真 click 到 `#screen`）；
   判有效须重算摘要比 PKCS#7 `messageDigest`（OID 后**直接是 SET(0x31)**）
+
+## ⚠️ PDF 验签缺口（2026-12-25 核实，尚未修）
+`pdf_verify.rs` 只做 4 项：ByteRange 摘要 / messageDigest / RSA 验签 / 证书有效期。
+**无任何文档级判断** → 别人拿我方产物追加盖章，我方验签**静默报「有效」**。
+- `extract_content()` 只查 `o1+l1<=len && o2+l2<=len`（边界内），
+  **不查 `o2+l2 == pdf.len()`** → 尾部追加视而不见
+- `VerifyOutcome` 无 `signature_count` / `covers_to_eof` / `trailing_len` / `doc_mdp_perm`
+- `engine.rs:1120` 传 `seal.byte_range` + `seal.pkcs7`，单签名视角，无全量 `data` 上下文
+- 全库搜 `DocMDP` / `/Perms` **0 命中** → 落章时没写认证签名，PDF 侧根本没有「封口」
+- 要补参照 OFD 的 `check_closure` 三件套：`sig_count` / `br[2]+br[3]==len` / DocMDP `/P 1`
 
 ## OFD 保存
 写 `Doc_0/Signs/Sign_N/{Signature.xml, Seal.esl, SignedValue.dat}`。**两种布局都要支持**：
 扁平 `Pages/Page_1.xml`（sample.ofd）vs 目录 `Pages/Page_1/Content.xml`（loan.ofd）。
 **唯一可靠做法读 `Document.xml` 的 `<Page ID BaseLoc>`**，绝不拼 `Page_{i}/Content.xml`。
-- ① `OFD.xml` 命名空间跟随原文件（否则 `unbound prefix`）② `PageRef` 填**真实 PageID**
-  （1 起）③ 页摘要路径错时不能静默写空串 ④ ZIP 漏写用「写入前键集合」差集（`contains()`
-  恒真）⑤ `pt→mm` 用 `25.4/72.0` ⑥ 前端用 `p.GetDocType()`
+- ① `OFD.xml` 命名空间跟随原文件 ② `PageRef` 填**真实 PageID**（1 起）③ 页摘要路径错时
+  不能静默写空串 ④ ZIP 漏写用「写入前键集合」差集（`contains()` 恒真）⑤ `pt→mm` 用
+  `25.4/72.0` ⑥ 前端用 `p.GetDocType()`
 - ⚠️ **`Event::Empty` vs `Event::Start`**：自闭合元素报 `Empty`，只匹配 Start 会
   **静默读不到**（表现章堆 (0,0)），必须双匹配
 - `Seal.esl` 图片是 **DER 里嵌裸 PNG** → 按魔数切（`89 50 4E 47`…IEND）
@@ -81,14 +92,13 @@ Rust 端 `preprocess_pdf_for_cjk()` 预嵌入 NotoSansSC 并改内容流字符�
 ## OFD 印章第三方可见性（双体系）
 `<StampAnnot>`（表69）**只描述位置、无图片字段**；外观必须由
 `Pages/Page_N/Annotation.xml` 的 `Type="Stamp"` 注释 + `<Appearance><ImageObject>` 提供，
-否则自家能显示（`ofd_seals.rs` 私有约定）、福昕看不到。见 `ofd_sign.rs` 3g~3j。
-四点同时对：① `CTM="w 0 0 h 0 0"`（不是 w/iw）② ResourceID 与 DocumentRes ID 同次分配
+否则自家能显示、福昕看不到。见 `ofd_sign.rs` 3g~3j。四点同时对：
+① `CTM="w 0 0 h 0 0"`（不是 w/iw）② ResourceID 与 DocumentRes ID 同次分配
 ③ 解析器处理 `Event::Empty` ④ `<CommonData>` 挂 DocumentRes 引用 + 补 MaxUnitID
 
 ## ⚠️ OFD 签名值必须是裸 SES，不能是 PKCS#7
 `GM/T 0099-2020` 7.2.2：`Type="Seal"` 时 `SignedValue.dat` **必须**是 `SES_Signature`
-（`GB/T 38540-2020` / GM/T 0031 V4），不能是 PKCS#7 `ContentInfo`（否则福昕左侧不出现
-「管理数字签名」）。
+（`GB/T 38540-2020` / GM/T 0031 V4），不能是 PKCS#7（否则福昕左侧不出现「管理数字签名」）。
 - `SES_Header@id` 是字面量 **`"ES"`**，版本 **4**，时间 `GeneralizedTime`(14位+Z)
 - 证书在 `SESeal` 层与 `SES_Signature` 层各一份且**字节必须相同**；`propertyInfo` 指向本
   签名的 **`Signature.xml`**（GB/T 33190 表1 固定名），不是 `Sign_N.xml`
@@ -102,22 +112,23 @@ Rust 端 `preprocess_pdf_for_cjk()` 预嵌入 NotoSansSC 并改内容流字符�
 1. **`update_ofd_xml` 曾有致命 off-by-one**：`<Signatures>` 自带 `>`，`op+tok.len()` 后再
    `find('>')` 会越过内容找到结束标签 → 必报「无法定位 DocRoot」。已改 `ofd_xml[op..]`
 2. **签名编号不能 `enumerate()` 从 0 数**（每次独立调用永远 `Sign_0/` 覆盖前一枚）→ 扫已有
-   `Signs/Sign_<n>/` 取 max+1；**`sign_entries` 必须先装载已有 `Signatures.xml`**，否则重写
-   抹掉历史条目；**`MaxSignId` 按 `s<数字>` 数值取最大**，不能取列表末位
+   `Signs/Sign_<n>/` 取 max+1；**`sign_entries` 必须先装载已有 `Signatures.xml`**；
+   **`MaxSignId` 按 `s<数字>` 数值取最大**，不能取列表末位
 3. **`Signature.xml` 根节点 `ID`** 必须 == `Signatures.xml` 的 `Signature@ID`
    （GM/T 0099 表B.1）。缺失 → 福昕直接忽略该签名
 4. **签名时间/有效期不能硬编码**：`current_time_tuple` 要 `js_sys::Date::now()` 兜底
 5. **命名空间统一到 `http://www.ofdspec.org/2016`**，且**早于任何摘要计算**。私有 ns
-   （`sample.ofd`）会让 `<Signatures>` 继承 → 福昕找不到入口 → 章可见但「管理数字签名」
-   不出现。**外观走宽松本地名匹配，签名入口严格按命名空间**。不可裸替换（会级联成
-   `20162016/…`），只改 `xmlns` 属性**值区间**6. **`doc_xml_hash` 必须在所有改写 Document.xml 的步骤之后算**
+   会让 `<Signatures>` 继承 → 福昕找不到入口 → 章可见但「管理数字签名」不出现。
+   **外观走宽松本地名匹配，签名入口严格按命名空间**。不可裸替换（会级联成
+   `20162016/…`），只改 `xmlns` 属性**值区间**
+6. **`doc_xml_hash` 必须在所有改写 Document.xml 的步骤之后算**
 7. **首章无效已根治**：`MaxUnitID` 用「一次性预留 1000 + 够用不动」，ID 起点用
    `scan_used_ids()` 扫真实 ID（**不能拿 `MaxUnitID` 当起点**，那是上界）
 
-## ✅ 封口签名 + 防线（2026-12-24/25）
+## ✅ OFD 封口签名 + 双层防线（2026-12-24/25）
 落章签名按 18.1 排除三类必追加文件，代价是「挪章」查不出。保存是最后改动点 → 追加一条
 **`Type="Sign"`** 全包签名。**但封口无法自证存在**：删掉 `Sign_2/` + `Signatures.xml` 一行
-后，剩余落章签名**实测全部自洽**（摘要全对），纯文档内验签看不出异常 → 防线必须两层。
+后，剩余落章签名**实测全部自洽** → 防线必须两层。
 验签**必须用 `raw_data`（签署后字节）**，不能用 `original_data`（PDF ByteRange 的"预处理
 前快照"，里面压根没有 `Sign_N`）。
 
@@ -125,25 +136,21 @@ Rust 端 `preprocess_pdf_for_cjk()` 预嵌入 NotoSansSC 并改内容流字符�
 - `Type` 只有 `Seal`/`Sign`（表66）；**必须无 `StampAnnot`/`<ofd:Seal>`/`Seal.esl`**，
   否则解析端读成章 → **幽灵章**，源头+解析端两层都要守
 - `parse_signatures_list` **必须读回 `Type`**；`parse_one_sign` 返
-  `ParsedSign::{Seal,NonVisual,Broken}`，**无 `StampAnnot` 返 `NonVisual`**（返
-  `Some(默认坐标)`/`None` 都会被 `empty_seal` 兜底画章）；`verify_ofd_seal_at` 用
-  `list_visual_sign_dirs` 而非 `list_sign_dirs`，否则第 2 枚章验封口 → 「摘要不符」
-- `References` **覆盖全包**（含落章排除的三类），排除 `Signs/**` 与 `OFD.xml`；**必须在
-  落章嵌入之后**执行；失败**必须向上抛错**不能静默
+  `ParsedSign::{Seal,NonVisual,Broken}`，**无 `StampAnnot` 返 `NonVisual`**；
+  `verify_ofd_seal_at` 用 `list_visual_sign_dirs` 而非 `list_sign_dirs`
+- `References` **覆盖全包**（含落章排除的三类），排除 `Signs/**` 与 `OFD.xml`；
+  **必须在落章嵌入之后**执行；失败**必须向上抛错**不能静默
 
 **层 1 验证端检查末位**（`check_closure`）
-- 判据用 **`MaxSignId` 指向那条**，不是「列表末位」—— 顺序可随手改，`MaxSignId` 是标准
-  要求必须指向已用最大 ID 的字段，改它成本更高
+- 判据用 **`MaxSignId` 指向那条**，不是「列表末位」
 - `OfdVerifyOutcome` 加 8 字段；`verify_ofd_signature` 拆 `verify_one` 防递归，再对封口
-  目录**补跑一次完整验签**（全包保护只在此）
+  目录**补跑一次完整验签**
 - **只提示不判失效**（标准未要求必须有封口，判失效会误伤历史产物）
-- **`closure_failed` 必须压过「本章签名有效」的绿勾**：挪章时落章报「没有修改」、封口报
-  「Annotation.xml 摘要不符」；主结论仍是绿勾用户看到勾就不往下读 → 降级为红色
-  **「文档已被修改」**
+- **`closure_failed` 必须压过「本章签名有效」的绿勾** → 降级为红色**「文档已被修改」**
 
 **层 2 外部锚定**
-- 三指纹：`sign_set_sm3`（按 ID 排序拼 `id\ttype\tbaseloc\n`，防删条目）、`package_sm3`
-  （整包 ZIP，防替换）、`max_sign_id`/`sign_count`（人眼核对）
+- 三指纹：`sign_set_sm3`（按 ID 排序拼 `id\ttype\tbaseloc\n`）、`package_sm3`（整包 ZIP）、
+  `max_sign_id`/`sign_count`
 - `seal_ofd_on_save_with_anchor` 一步返回字节+锚点；**锚点须在 `pack_zip` 之后算**
 - `save_to` 契约是 `"1"` 不能改 → 锚点走 `SAVE_ANCHOR` thread_local，配
   `get_save_anchor()`/`verify_against_anchor(json)`/`get_closure_status()`
@@ -153,7 +160,10 @@ Rust 端 `preprocess_pdf_for_cjk()` 预嵌入 NotoSansSC 并改内容流字符�
 - 验证：`verify-ofd-closure-sign.mjs` **37/37**、`-detect.mjs` **8/8**
 
 ## 待办 / 已知缺口
+- **PDF 追加检测缺失**（见上「PDF 验签缺口」节，优先级最高）
+- `pdf_verify.rs` 补 SM2 验签分支（P1-2）：`verify_rsa()` 只有 `OID_SHA1`/`OID_SHA256`
+  两个分支，`OID_SM3` 已定义但落 `else { false }` **静默返回 false**
 - **重叠章命中顺序反了**：`compute_seal_hit` 正序先命中即返回，绘制却后画在上 → 重叠区
   点「上面」那枚命中下面那枚（`diag-overlap-hit.mjs` 实测，未修）
-- `pdf_verify.rs` 补 SM2 验签分支（P1-2，同样处理 distid/Z）；证书仍 Mock 自签
-- 默认缩放「适应宽度」：声称完成但**实际未落盘**，`zoomMode` 仍 `'page'`；`save_to` 仍空
+- 证书仍 Mock 自签；默认缩放「适应宽度」实际未落盘（`zoomMode` 仍 `'page'`）；
+  `DocumentEngine::save_to` 仍空实现

@@ -381,6 +381,30 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
     // 封口签名自己验不过 —— 决定主结论是否要降级（见下方 title 判断）
     let closure_failed = avail && total_sigs > 0 && closure_present && closure_checked && !closure_ok;
 
+    // ── PDF 的 coversToEof（签名覆盖到文件尾）──────────────────
+    //
+    // 「签过的字节有没有变」由摘要/签名回答；「有没有没签过的字节」由
+    // coversToEof 回答：取全文件覆盖终点最大的那条签名（最后一签），
+    // 看它的 ByteRange 终点是否等于当前文件长度。尾部多出来的字节
+    // 不受任何签名保护，可以塞一个增量版改写显示内容。
+    //
+    // ⚠️ 只有「当前点开的这一枚就是最后一签」时，covers_to_eof=false
+    // 才代表签后追加。前面章（或本枚后面还有续签）end < file_len 属于
+    // 正常的多签结构，绝不能报警。
+    let covers_to_eof = vr
+        .get("covers_to_eof")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
+    let is_last_signature = vr
+        .get("is_last_signature")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let tail_uncovered = vr
+        .get("tail_uncovered_bytes")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let eof_uncovered = avail && is_last_signature && !covers_to_eof;
+
     // Some(文案, 是否警告色)
     let closure_line: Option<(String, bool)> = if !avail || total_sigs == 0 {
         // 没有签名或压根不是 OFD（PDF 没有这个概念）→ 不提这件事，
@@ -446,6 +470,36 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
                 "签名无效",
                 vec![
                     "签名应用后，该文档已被修改。".to_string(),
+                    trust_line.to_string(),
+                ],
+                "#fff2f0", "#ffccc7", "#ff4d4f", "×",
+            )
+        } else if eof_uncovered {
+            // ── 最后一签未覆盖到文件尾 → 尾部的增量没有任何签名罩住 ──
+            //
+            // 此时本枚签名自身仍有效（摘要/签名都过），但文件在它之后又被
+            // 追加了内容；那部分字节可以改写页面显示，所以不能给出
+            // 「签名应用后，该文档没有修改」的安心结论。
+            let detail = if tail_uncovered > 0 {
+                format!("文件尾部有 {} 字节未被任何签名覆盖（存在签后追加的增量）。", tail_uncovered)
+            } else {
+                "最后一枚签名的 ByteRange 终点与文件长度不一致（存在未被覆盖的字节）。".to_string()
+            };
+            // 已覆盖字节的校验结论要按实际完成度说，不能对只做了摘要校验的
+            // 国密自定义容器（DJ.GMPkiLite）声称"签名值有效"。
+            let covered_ok = if sig_checked && sig_ok {
+                "本枚签名对已覆盖字节的摘要与签名值仍然有效，但追加部分不受保护，可据此改写页面显示内容。"
+            } else if digest_checked && digest_ok {
+                "本枚签名对已覆盖字节的摘要校验仍然通过，但追加部分不受保护，可据此改写页面显示内容。"
+            } else {
+                "本枚签名的校验未能完整通过，且追加部分不受任何签名保护，可据此改写页面显示内容。"
+            };
+            (
+                "文档已被修改",
+                vec![
+                    "最后一枚签名之后，文件又被追加了内容（签后增量）。".to_string(),
+                    detail,
+                    covered_ok.to_string(),
                     trust_line.to_string(),
                 ],
                 "#fff2f0", "#ffccc7", "#ff4d4f", "×",
@@ -539,6 +593,24 @@ fn show_verify(seal_json: &str) -> Result<(), JsValue> {
     rows.push_str(&row("位置", &format!("({}, {})", x.round(), y.round())));
     rows.push_str(&row("大小", &format!("{} × {} pt", w.round(), h.round())));
     rows.push_str(&row("签名状态", if signed { "已签署" } else { "未签署" }));
+    // coversToEof：PDF 验签才有这个字段（OFD 走封口签名那套）
+    // 这一行回答的是「**本枚签名**是否覆盖到文件尾」：
+    //   - 只有最后一签才可能覆盖到文件尾；非末签显示「—」而不是「否」，
+    //     否则会把正常的续签结构误读成异常。
+    if avail && vr.get("covers_to_eof").is_some() {
+        let cov_text = if is_last_signature {
+            if covers_to_eof {
+                "是（最后一枚签名覆盖到文件尾）".to_string()
+            } else if tail_uncovered > 0 {
+                format!("否（文件尾部 {} 字节未被任何签名覆盖）", tail_uncovered)
+            } else {
+                "否（最后一枚签名的覆盖终点与文件长度不一致）".to_string()
+            }
+        } else {
+            "—（本枚不是最后一签，其后还有签名）".to_string()
+        };
+        rows.push_str(&row("是否覆盖到文件尾", &cov_text));
+    }
     if !s("signCertSn").is_empty() {
         rows.push_str(&row("证书序列号", &s("signCertSn")));
     }
