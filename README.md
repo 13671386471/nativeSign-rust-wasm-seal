@@ -1,6 +1,6 @@
-# 点聚版式文档签章引擎 · Rust WASM 重构版
+# 版式文档签章引擎 · Rust WASM 版
 
-用 Rust + WebAssembly 重写点聚原 C++/Qt 版式文档签章引擎（原 `dianjureader.wasm` 31 MB）。
+用 Rust + WebAssembly 实现 版式文档签章引擎
 浏览器本地完成 PDF / OFD 的**渲染、落章、数字签名、验签**，产物 **2.44 MB**（约原体积 7.9%），
 对外暴露 **98 个** 与 `OFD_Plugin` 同名的 API，Vue 业务方理论上零改动替换。
 

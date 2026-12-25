@@ -2,7 +2,7 @@
 name = "dianju-wasm-seal"
 version = "0.1.0"
 edition = "2021"
-description = "点聚版式文档签章引擎 - Rust WASM 重构版"
+description = "版式文档签章引擎 - Rust WASM 版"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

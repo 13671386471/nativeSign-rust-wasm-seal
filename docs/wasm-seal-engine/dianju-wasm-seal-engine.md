@@ -1,4 +1,4 @@
-# 点聚 C++/Qt WASM 签章引擎 · 功能域与交互时序分析
+#  C++/Qt WASM 签章引擎 · 功能域与交互时序分析
 
 > 分析对象：`D:\workspace\front-new\dianju-ui-admin\src\views\wasmSeal\index.vue`
 > 胶水层：`D:\workspace\front-new\dianju-ui-admin\public\wasm\dianjureader.js`
@@ -10,7 +10,7 @@
 
 ## 摘要（结论先行）
 
-`index.vue` **本身不实现任何签章算法**。它调用的是点聚（Dianju）的 **C++/Qt 版式文档签章引擎**，该引擎经 Emscripten 编译为 WebAssembly（`dianjureader.wasm`，31 MB），由 Vue 组件通过全局桥对象 `OFD_Plugin` 驱动。
+`index.vue` **本身不实现任何签章算法**。它调用的是（Dianju）的 **C++/Qt 版式文档签章引擎**，该引擎经 Emscripten 编译为 WebAssembly（`dianjureader.wasm`，31 MB），由 Vue 组件通过全局桥对象 `OFD_Plugin` 驱动。
 
 其架构本质是 **"前端编排 + wasm 引擎承载算法"**：
 

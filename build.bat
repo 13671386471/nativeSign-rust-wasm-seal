@@ -1,6 +1,6 @@
 @echo off
 REM ============================================================
-REM 构建脚本 — dianju-wasm-seal (Rust WASM 重构版)
+REM 构建脚本 — dianju-wasm-seal (Rust WASM 版)
 REM
 REM 前置要求:
 REM   1. Rust 工具链 (rustup, cargo)

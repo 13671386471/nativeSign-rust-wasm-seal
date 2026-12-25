@@ -2,7 +2,7 @@
  * ofd_plugin.js — JS 桥接层 (兼容原 OFD_Plugin API)
  *
  * 将 Rust WASM 引擎暴露的 API 包装为与原 OFD_Plugin 兼容的接口，
- * 使现有 Vue 组件无需修改即可使用重构后的 WASM 引擎。
+ * 使现有 Vue 组件无需修改即可使用后的 WASM 引擎。
  *
  * 使用方法：
  *   在 HTML 中先引入 WASM 产物，再引入此文件：

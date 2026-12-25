@@ -1,4 +1,4 @@
-//! 点聚版式文档签章引擎 — Rust WASM 重构版
+//! 版式文档签章引擎 — Rust WASM 版
 //!
 //! 提供与原始 OFD_Plugin 兼容的 JavaScript API（98 个 `#[wasm_bindgen]` 导出）。
 //!

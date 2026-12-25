@@ -1,5 +1,5 @@
 <svg width="100%" viewBox="0 0 680 560" role="img">
-  <title>点聚 C++/Qt WASM 签章引擎架构与调用链</title>
+  <title> C++/Qt WASM 签章引擎架构与调用链</title>
   <desc>从 Vue 组件经 JS 桥、Qt WASM 运行时到底层 C++/Qt 引擎，以及 DI_* 依赖注入与浏览器能力的分层结构。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -14,7 +14,7 @@
     .c-teal rect { fill:#E1F5EE; stroke:#0F6E56; stroke-width:0.5; }
   </style>
 
-  <text class="th" x="340" y="28" text-anchor="middle">点聚 C++/Qt WASM 签章引擎 · 架构与调用链</text>
+  <text class="th" x="340" y="28" text-anchor="middle"> C++/Qt WASM 签章引擎 · 架构与调用链</text>
 
   <g class="box">
     <rect x="90" y="50" width="500" height="58" rx="10" stroke-width="0.5"/>

@@ -1,6 +1,6 @@
 # rust-wasm-seal 功能实现状态对照表
 
-> 项目：`dianju-wasm-seal`（点聚版式文档签章引擎 · Rust WASM 重构版）
+> 版式文档签章引擎 · Rust WASM 版
 > 对比对象：原 C++/Qt WASM 签章引擎（`front-new/dianju-ui-admin`，即 `dianjureader.wasm`，见 `docs/wasm-seal-engine/`）
 > **本轮核对日期：2026-12-09，依据 `src/*.rs` 全量重读（13549 行 / 20 模块 / 98 个 `#[wasm_bindgen]` 导出）**
 >
@@ -558,7 +558,7 @@ let sh = seal.height * ky;
 
 ## 四、与原 C++/Qt 引擎的能力落差（更新后）
 
-| 维度 | 原 C++/Qt 引擎 | Rust 重构版 |
+| 维度 | 原 C++/Qt 引擎 | Rust 版 |
 |---|---|---|
 | 体积 | 31 MB（Qt + Emscripten） | **2.44 MB**（约 7.9%） |
 | 渲染 | Qt 内置，PDF+OFD 高保真 | PDFium（PDF 真）+ Canvas2D（OFD 近似） |
