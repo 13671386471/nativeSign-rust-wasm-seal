@@ -164,32 +164,7 @@
   .icon-btn:disabled{opacity:.32;cursor:default;background:transparent;color:var(--ink-2);}
   .icon-btn:disabled:hover{background:transparent;color:var(--ink-2);}
 
-  /* 合并后的「保存」分裂按钮 */
-  .split{position:relative;display:inline-flex;}
-  .split .btn.main{border-radius:7px 0 0 7px;border-right-color:#eef2f7;}
-  .split .btn.caret-btn{border-radius:0 7px 7px 0;padding:0 8px;border-left:none;}
-  .menu{
-    position:absolute;right:0;top:calc(100% + 6px);z-index:60;
-    min-width:196px;padding:5px;
-    background:#fff;border:1px solid var(--line);border-radius:10px;
-    box-shadow:var(--shadow-3);
-    opacity:0;transform:translateY(-6px);pointer-events:none;
-    transition:opacity .16s ease, transform .18s cubic-bezier(.2,.8,.3,1);
-  }
-  .menu.open{opacity:1;transform:none;pointer-events:auto;}
-  .menu button{
-    display:flex;align-items:center;gap:8px;width:100%;
-    height:32px;padding:0 10px;border:none;border-radius:7px;
-    background:transparent;color:var(--ink-2);
-    font-size:12.5px;text-align:left;cursor:pointer;
-  }
-  .menu button:hover{background:#f5f8fd;color:var(--ink);}
-  .menu button.is-disabled,
-  .menu button:disabled{color:var(--ink-3);cursor:default;opacity:.55;}
-  .menu button.is-disabled:hover,
-  .menu button:disabled:hover{background:transparent;color:var(--ink-3);}
-  .menu .msep{height:1px;background:var(--line-2);margin:4px 6px;}
-  .menu .tip{font-size:11px;color:var(--ink-3);margin-left:auto;}
+  /* 保存按钮（曾为「保存 + 下拉」分裂按钮，下拉已删；格式由文档类型自动决定） */
 
   /* ================= 阅读区 ================= */
   .viewer{
@@ -670,28 +645,25 @@
 
       <div class="divider"></div>
 
-      <!-- 合并后的保存按钮：主按钮 = 保存并下载，右侧展开更多动作 -->
-      <div class="split">
-        <button class="btn main" id="btnSave" title="保存并下载 (Ctrl+S)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>
-          </svg>
-          保存
-        </button>
-        <button class="btn caret-btn" id="btnSaveMenu" title="更多保存动作">
-          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
-        </button>
-        <div class="menu" id="saveMenu">
-          <button data-act="pdf">保存为 PDF<span class="tip">下载</span></button>
-          <button data-act="ofd">保存为 OFD<span class="tip">下载</span></button>
-        </div>
-      </div>
 
       <button class="btn primary" id="btnSign" disabled>
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>
         </svg>
         签章
+      </button>
+      <!-- 保存：格式由文档类型自动决定，不给用户选
+           —— 曾经这里是个「保存 + 下拉选 PDF/OFD」的分裂按钮，但那个下拉提供的是
+           **假自由度**：saveAs() 里的 `fmt !== docFmt` 守卫已经把跨格式挡死了，
+           用户选什么根本不起作用，选错只会弹错。既然唯一答案由文档类型决定，
+           就没有理由让用户猜 —— 交给 saveCurrent() 自己去问 p.GetDocType()。
+           按钮文案由 syncDocUI() 写成「保存 PDF」/「保存 OFD」，让用户在点之前
+           就知道会得到什么（文件名后缀要下载完才看得见，中间这段时间不能让人瞎着）。 -->
+      <button class="btn" id="btnSave" title="保存并下载 (Ctrl+S)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>
+        </svg>
+        保存
       </button>
     </div>
   </header>
@@ -1187,8 +1159,6 @@
   var btnUndo = document.getElementById('btnUndo');
   var btnRedo = document.getElementById('btnRedo');
   var btnSave = document.getElementById('btnSave');
-  var btnSaveMenu = document.getElementById('btnSaveMenu');
-  var saveMenu = document.getElementById('saveMenu');
   var btnSign = document.getElementById('btnSign');
 
   var railOpen = document.getElementById('railOpen');
@@ -1443,7 +1413,10 @@
     // 撤销重做没有意义（没有本次会话的章可撤），保存会把未改动的原文件重新落盘，
     // 设置改的是签署参数，对已签文件同样无意义。
     btnSave.disabled = !open || ro;
-    btnSaveMenu.disabled = !open || ro;
+    // 文案跟着文档类型走：「保存 PDF」/「保存 OFD」/ 无文档时「保存」。
+    // syncDocUI 是同步函数且每帧都会被调用，不能 await（会把整个 UI 同步拖慢）；
+    // detectDocFmt 内部有引擎调用，所以不等待它 —— 文案稍后一帧才更新，没有影响。
+    syncSaveButtonLabel();
     btnSettings.disabled = !open || ro;
     btnSettings.title = ro ? '已签文档为只读模式，不可修改签署参数' : '签署参数设置';
     // 已签成品（自带签章）→ 禁止落新章。这是硬性业务约束，不只是 UI 暗示。
@@ -2097,33 +2070,63 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
   }
 
-  async function saveAs(fmt) {
+  // 当前文档应当保存成什么格式 —— **唯一判据来源**。
+  //
+  // 这里**不是**"OFD 未实现"—— OFD 签章嵌入早已实现（src/ofd_sign.rs，
+  // 按 GB/T 33190-2016 在 ZIP 内写 Signs/Sign_N/{Sign_N.xml, Seal.esl, SignedValue.dat}）。
+  // 真正要防的是**跨格式改名**：OFD 文档的 raw_data 是 OFD 的 ZIP 字节，
+  // 若存成 .pdf 就得到一个改错后缀的 ZIP；PDF 反之亦然。
+  //
+  // 必须问引擎（p.GetDocType()），不能看文件名后缀 —— 用户可能把 .ofd 改名成别的，
+  // 而 raw_data 的实际类型由加载时判定。
+  //
+  // ## 为什么把它抽成独立函数
+  //
+  // 保存动作（saveCurrent）和按钮文案（syncSaveButtonLabel）都要知道格式。
+  // 若各自算一遍，两处判据一旦漂移，出现的就是"按钮上写着 PDF、存下去却是 OFD"
+  // 这种最难查的 bug。只留一个出口。
+  async function detectDocFmt(p) {
+    try {
+      var t = await p.GetDocType();
+      return (String(t).toLowerCase() === 'ofd') ? 'ofd' : 'pdf';
+    } catch (typeErr) {
+      console.warn('[save] 读取文档类型失败，按文件名兜底:', typeErr);
+      return /\.ofd$/i.test(S.fileName || '') ? 'ofd' : 'pdf';
+    }
+  }
+
+  // 把 #btnSave 的文案换成「保存 PDF」/「保存 OFD」。
+  //
+  // 删掉下拉之后，用户点之前完全不知道会得到什么 —— 文件名后缀 `_signed.pdf`
+  // 要下载完才看得见，中间这段时间不能让人瞎着。所以文案必须提前说明格式。
+  //
+  // 注意只改**文本节点**，不能 innerHTML（会重建 <svg>，图标丢失）。
+  async function syncSaveButtonLabel() {
+    if (!hasDoc()) { setSaveLabel('保存'); return; }
+    var fmt = await detectDocFmt(plugin());
+    setSaveLabel('保存 ' + fmt.toUpperCase());
+  }
+
+  function setSaveLabel(text) {
+    // 只清文本节点、保留 <svg>：用 innerHTML 会把图标一起重建掉。
+    // nodeType === 3 已经排除了元素节点，不必再比对 svg 引用。
+    for (var i = btnSave.childNodes.length - 1; i >= 0; i--) {
+      if (btnSave.childNodes[i].nodeType === 3) btnSave.removeChild(btnSave.childNodes[i]);
+    }
+    btnSave.appendChild(document.createTextNode(' ' + text));
+  }
+
+  // 保存并下载当前文档。**不再接收格式参数** —— 格式由文档类型自己决定。
+  //
+  // 改动前是 saveAs(fmt)，调用方硬编码传 'pdf'（工具栏按钮和 Ctrl+S 都是），
+  // 于是 OFD 文档点保存必然撞上 `fmt !== docFmt` 守卫报错，只能绕去下拉里手动选。
+  // 现在格式只有一个来源（detectDocFmt），不存在"传错了"这种可能。
+  async function saveCurrent() {
     if (!hasDoc()) { toast('请先打开文档'); return; }
     if (isSignedReadonly()) { toast('只读模式下不可保存'); return; }
     var p = plugin();
 
-    // 保存格式必须与当前文档类型一致。
-    //
-    // 这里**不是**"OFD 未实现"—— OFD 签章嵌入早已实现（src/ofd_sign.rs，
-    // 按 GB/T 33190-2016 在 ZIP 内写 Signs/Sign_N/{Sign_N.xml, Seal.esl, SignedValue.dat}）。
-    // 真正要防的是**跨格式改名**：OFD 文档的 raw_data 是 OFD 的 ZIP 字节，
-    // 若存成 .pdf 就得到一个改错后缀的 ZIP；PDF 反之亦然。
-    // 所以判据是"文档类型 == 目标格式"，而不是硬禁 ofd。
-    //
-    // 文档类型必须问引擎（p.GetDocType()），不能看文件名后缀 ——
-    // 用户可能把 .ofd 改名成别的，而 raw_data 的实际类型由加载时判定。
-    var docFmt = 'pdf';
-    try {
-      var t = await p.GetDocType();
-      docFmt = (String(t).toLowerCase() === 'ofd') ? 'ofd' : 'pdf';
-    } catch (typeErr) {
-      console.warn('[save] 读取文档类型失败，按文件名兜底:', typeErr);
-      docFmt = /\.ofd$/i.test(S.fileName || '') ? 'ofd' : 'pdf';
-    }
-    if (fmt !== docFmt) {
-      toast('当前是 ' + docFmt.toUpperCase() + ' 文档，只能保存为 .' + docFmt);
-      return;
-    }
+    var fmt = await detectDocFmt(p);
 
     toast('正在保存并嵌入签名…');
     try {
@@ -2609,25 +2612,9 @@
       loadDocument(f);
     });
 
-    // ---- 保存（合并按钮）----
-    btnSave.addEventListener('click', function () { saveAs('pdf'); });
-    btnSaveMenu.addEventListener('click', function (e) {
-      e.stopPropagation();
-      saveMenu.classList.toggle('open');
-    });
-    saveMenu.addEventListener('click', function (e) {
-      var b = e.target.closest('button[data-act]');
-      if (!b) return;
-      if (b.disabled || b.classList.contains('is-disabled')) return;
-      saveMenu.classList.remove('open');
-      var act = b.getAttribute('data-act');
-      saveAs(act);
-    });
-    document.addEventListener('click', function (e) {
-      if (!saveMenu.contains(e.target) && e.target !== btnSaveMenu) {
-        saveMenu.classList.remove('open');
-      }
-    });
+    // ---- 保存 ----
+    // 格式不再由用户选，由 saveCurrent 内部的 detectDocFmt 决定。
+    btnSave.addEventListener('click', function () { saveCurrent(); });
 
     // ---- 签章 ----
     btnSign.addEventListener('click', openSealModal);
@@ -2768,7 +2755,6 @@
     // ---- 键盘 ----
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
-        if (saveMenu.classList.contains('open')) { saveMenu.classList.remove('open'); return; }
         if (sealPop.classList.contains('open')) { closeSealPop(); return; }
         if (settingsMask.classList.contains('open')) { closeMask(settingsMask); return; }
         if (sealModal.classList.contains('open')) { closeMask(sealModal); return; }
@@ -2781,7 +2767,7 @@
         e.preventDefault();
         if (hasDoc()) {
           if (isSignedReadonly()) toast('只读模式下不可保存');
-          else saveAs('pdf');
+          else saveCurrent();
         }
         return;
       }

@@ -293,20 +293,62 @@ const setRes = await page.eval(`(async () => {
 })()`);
 console.log('  ' + setRes);
 
-step('13. OFD 导出占位提示');
+step('13. OFD 文档：保存自动输出 .ofd（无下拉，格式由文档类型决定）');
+// 历史：这里原本验的是「点保存下拉里的『保存为 OFD』→ 弹占位提示」。
+// 那个下拉已下线 —— 格式由文档类型自动决定。本场景随之改成真正有价值的回归：
+// 打开一个 OFD 文档，点唯一的保存按钮，必须下载出 .ofd 文件。
+//
+// 这条断言直接锁住一个曾经存在的真 bug：btnSave 的点击回调硬编码 saveAs('pdf')，
+// 撞上 saveAs 内部的 `fmt !== docFmt` 守卫 → OFD 文档点保存必然失败，
+// 用户只能自己学会「OFD 要走下拉」。删掉下拉后，这个 bug 必须修掉且不再复发。
 const ofdRes = await page.eval(`(async () => {
-  window.__app.state.cfg.format = 'pdf';  // 复位
-  const menu = document.getElementById('saveMenu');
-  document.getElementById('btnSaveMenu').click();
-  await new Promise(r => setTimeout(r, 200));
-  const open = menu.classList.contains('open');
-  const items = [...menu.querySelectorAll('button[data-act]')].map(b => b.dataset.act);
-  menu.querySelector('button[data-act="ofd"]').click();
-  await new Promise(r => setTimeout(r, 400));
-  return JSON.stringify({ open, items, toast: document.getElementById('toast').textContent,
-    toastShown: document.getElementById('toast').classList.contains('show') });
+  window.__app.state.cfg.format = 'pdf';  // 复位签署参数
+
+  // 1. 加载真实 OFD
+  const buf = await (await fetch('sample.ofd')).arrayBuffer();
+  const f = new File([buf], 'sample.ofd', { type: 'application/ofd' });
+  await window.__app.loadDocument(f);
+  await new Promise(r => setTimeout(r, 1200));
+
+  // 2. 落一枚章（OFD 保存需要至少走一次嵌入路径，才能验出真实链路）
+  const hasDoc = !!window.__app.state.fileName;
+  const btn = document.getElementById('btnSave');
+  const label = btn.textContent.replace(/\\s+/g, ' ').trim();
+
+  // 3. 拦截 DOM 下载，看拿到的文件名与字节
+  const orig = HTMLAnchorElement.prototype.click;
+  let captured = null;
+  HTMLAnchorElement.prototype.click = function () {
+    if (this.download) captured = { href: this.href, name: this.download };
+    return orig.apply(this, arguments);
+  };
+  btn.click();
+  for (let i = 0; i < 60 && !captured; i++) await new Promise(r => setTimeout(r, 200));
+  HTMLAnchorElement.prototype.click = orig;
+
+  let size = 0;
+  if (captured) {
+    const d = await (await fetch(captured.href)).arrayBuffer();
+    size = d.byteLength;
+  }
+  return JSON.stringify({
+    hasDoc, label, captured: !!captured,
+    name: captured && captured.name,
+    sizeKB: Math.round(size / 1024),
+    dropdownGone: !document.getElementById('btnSaveMenu') && !document.getElementById('saveMenu'),
+    toast: document.getElementById('toast').textContent
+  });
 })()`);
 console.log('  ' + ofdRes);
+{
+  const r = JSON.parse(ofdRes);
+  console.log('  ' + (r.dropdownGone ? '✓' : '✗') + ' 下拉按钮已不存在');
+  console.log('  ' + (/^保存 OFD$/.test(r.label) ? '✓' : '✗') + ' 按钮文案为「保存 OFD」（实际：' + r.label + '）');
+  console.log('  ' + (r.captured ? '✓' : '✗') + ' 触发了下载');
+  console.log('  ' + (/\.ofd$/i.test(r.name || '') ? '✓' : '✗') + ' 下载文件名为 .ofd（实际：' + r.name + '）');
+  console.log('  · 大小 ' + r.sizeKB + ' KB');
+  console.log('  · toast: ' + r.toast);
+}
 
 console.log('\n════════════════════════');
 if (errs.length) {

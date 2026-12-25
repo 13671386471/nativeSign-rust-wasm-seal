@@ -315,26 +315,30 @@ try {
   check('退出后文档字节不再增长', (await docSize()) === sizeBeforeExtra);
 
   // ---------------------------------------------------------------
-  // 断言 6：保存菜单只剩两项
+  // 断言 6：保存入口已收敛为单一按钮（下拉已删除）
   // ---------------------------------------------------------------
-  section('保存菜单已删除「仅嵌入签名」（断言 6）');
-  const menuItems = await page.eval(`(() => {
-    const btns = document.querySelectorAll('#saveMenu button[data-act]');
-    return JSON.stringify(Array.prototype.map.call(btns, b => ({
-      act: b.getAttribute('data-act'),
-      text: b.textContent.replace(/\\s+/g, ' ').trim()
-    })));
-  })()`);
-  const items = JSON.parse(menuItems);
-  results.push('  · 保存菜单项: ' + items.map(i => i.act + '(' + i.text + ')').join(', '));
-  check('菜单仅 2 项', items.length === 2, 'len=' + items.length);
-  check('含 pdf 项', items.some(i => i.act === 'pdf'));
-  check('含 ofd 项', items.some(i => i.act === 'ofd'));
-  check('不含 embed 项', !items.some(i => i.act === 'embed'));
-  check('菜单中无「仅嵌入签名」文案', await page.eval(
-    `document.getElementById('saveMenu').textContent.indexOf('仅嵌入签名') < 0`) === true);
-  check('无 msep 分隔线残留', await page.eval(
-    `document.querySelectorAll('#saveMenu .msep').length === 0`) === true);
+  // 历史：这里原本验的是「保存菜单在删掉『仅嵌入签名』后只剩 pdf/ofd 两项」。
+  // 后来整个下拉都下线了 —— 格式由文档类型自动决定，不再让用户选（那个下拉提供的
+  // 是假自由度：saveAs() 里的格式守卫只认一个答案，选错只会报错）。
+  // 断言随之改为：下拉相关的 DOM 必须全部不存在，只剩一个 #btnSave。
+  section('保存入口已收敛为单按钮（断言 6）');
+  const saveUI = JSON.parse(await page.eval(`(() => {
+    const btn = document.getElementById('btnSave');
+    return JSON.stringify({
+      saveBtns: document.querySelectorAll('.actions button#btnSave').length,
+      hasCaret: !!document.getElementById('btnSaveMenu'),
+      hasMenu: !!document.getElementById('saveMenu'),
+      menuItems: document.querySelectorAll('#saveMenu button[data-act]').length,
+      label: btn ? btn.textContent.replace(/\\s+/g, ' ').trim() : null
+    });
+  })()`));
+  results.push('  · 保存按钮文案: ' + saveUI.label);
+  check('存在唯一 #btnSave', saveUI.saveBtns === 1, 'n=' + saveUI.saveBtns);
+  check('下拉箭头按钮已删除', saveUI.hasCaret === false);
+  check('保存菜单已删除', saveUI.hasMenu === false);
+  check('无遗留 data-act 菜单项', saveUI.menuItems === 0, 'n=' + saveUI.menuItems);
+  check('按钮文案标明格式（保存 PDF / 保存 OFD）',
+    /^保存 (PDF|OFD)$/.test(saveUI.label || ''), 'label=' + saveUI.label);
   check('无 embedOnly 函数残留', await page.eval(
     `typeof window.__app.embedOnly !== 'function'`) === true);
   check('无 setEmbedSignatureMenu 残留', await page.eval(

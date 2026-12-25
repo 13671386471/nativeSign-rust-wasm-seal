@@ -6,8 +6,8 @@
 （原「幽灵章」，已改名）· ㊂ 缺 `Type` 被误读成落章而凭空画的章。
 
 ## 构建
-`wasm-pack build --target web --out-dir pkg --out-name dianju_wasm_seal`（改 `.rs` 必重建）；
-验证用 `--target nodejs`。全量 7min，增量 1min。**本机原生 Rust 测试不可用**（缺 dlltool）。
+`wasm-pack build --target web --out-dir pkg --out-name dianju_wasm_seal`（改 `.rs` 必重建）。
+**本机原生 Rust 测试不可用**（缺 dlltool）→ 一律 wasm 实测。
 初始化顺序不可调换：`pdfium-ready` → 加载 pkg js → `initialize_pdfium_render()`（
 `local_wasm_module` 必须是 wasm-bindgen 模块对象）→ 注册字体 → `warmup_crypto()`（**先于**
 `init_application()`）。⚠️ `ccall` 调未导出函数会**永久毒化 PDFium**。
@@ -31,7 +31,7 @@ SM2 用 RustCrypto `sm2 = "0.13"`，已弃 libsm（`g_table()` 8192 次点乘 wa
 2. `/ByteRange` 不能事后 splice 回填 → **多轮重建**，2 轮收敛
 3. `signed` 唯一语义是「已写进 raw_data 字节」，构建 PKCS#7 时不能置位
 4. 搜对象要 `is_obj_boundary()` + `search_from` 双保险（`"100 0 obj"` 误命中 `"1100 0 obj"`）
-5. `SIGNATURE_CONTENTS_SIZE` = **12288（6KB）**；实测 PDF 1570B / OFD 2738B
+5. `SIGNATURE_CONTENTS_SIZE` = **12288（6KB）**
 
 ## ✅ 每枚章一次嵌入（α 方案，不要再改）
 `index.html` 全文**只有一处** `EmbedSignatures()`（`Window.SelectPoint` 内）：每点左键 → 落
@@ -40,47 +40,42 @@ SM2 用 RustCrypto `sm2 = "0.13"`，已弃 libsm（`g_table()` 8192 次点乘 wa
 
 ## ✅ PDF DocMDP 封口 + 尾部追加检测（2026-12-25 已实现）
 第一签写认证签名（`/Reference /DocMDP` + **必须同时登记 `Catalog /Perms`**，只写前者
-Acrobat 不认），第二签起不写（ISO 要求唯一）。P 默认 **2**（多方连续落章；`1` 会让
-第二个人的章一落就把第一签判失效）→ 归档件用 `SetDocMdpPerm(1)` 显式覆盖。
-`coverage()` 用**区间并集**而非 max_end（能发现中间挖洞）；`count_revisions()` 数
-`%%EOF`；`analyze()` 给六档 `doc_verdict`。
+Acrobat 不认），第二签起不写（ISO 要求唯一）。P 默认 **2**（`1` 会让第二个人的章一落就把
+第一签判失效）→ 归档件用 `SetDocMdpPerm(1)` 覆盖。
+`coverage()` 用**区间并集**而非 max_end（能发现中间挖洞）；`count_revisions()` 数 `%%EOF`。
 - ⚠️ **文档级事实不能挂在「当前点开哪一枚」上**：原 `eof_uncovered` 要求
-  `is_last_signature` → 点开前面的章时追加完全看不见（绿勾 + 红字同时出现）。主结论
-  改用 `doc_verdict` 四档：`appended_denied`/`revision_mismatch`/`appended` → 红
-  「文档已被修改」；`appended_allowed` → **橙**「文档在签署后被追加了内容」
-  （P≥2 可能授权，但绝不给绿勾）。旧 `eof_uncovered` 只在 `doc_verdict` 为空时兜底
-- ⚠️ **改字节伪造 P=1 测不到 DocMDP 路径**：改签名字典会破坏第一签摘要 → 在「签名无效」
-  处就截获。必须用 `SetDocMdpPerm(1)` 合法签出再追加
-- ⚠️ **旧断言会把 bug 固化成期望**：`coverseof` B1 曾断言「非末签不误报」，那正是漏判
-- 验证：`verify-pdf-docmdp.mjs` **26/26**；`coverseof` 21/21、`seal-embed` 16/16、
-  `rsa-openssl` 6/6、`ofd-closure-sign` 37/37
+  `is_last_signature` → 点开前面的章时追加完全看不见。主结论改用 `doc_verdict` 四档：
+  `appended_denied`/`revision_mismatch`/`appended` → 红；`appended_allowed` → **橙**
+  （P≥2 可能授权，但绝不给绿勾）。旧字段只在 `doc_verdict` 为空时兜底
+- ⚠️ **改字节伪造 P=1 测不到 DocMDP 路径**：会先破坏第一签摘要 → 在「签名无效」处截获。
+  必须用 `SetDocMdpPerm(1)` 合法签出再追加。**旧断言会把 bug 固化成期望**（`coverseof`
+  B1 曾断言「非末签不误报」，那正是漏判）
+- 验证：`verify-pdf-docmdp.mjs` 26/26（旁证 `coverseof` 21/21、`seal-embed` 16/16）
 
 ## ✅ PDF 签署流程基线（`/Info /DianjuBaseline`，2026-12-25 已实现）
 解决「两方签完 → 第三方在**别的平台正规盖一枚合规章**」：**所有结构性判据都拦不住**
 （合法追加让签名数与 `%%EOF` 同步 +1，`unsigned` 恒 0，`covers_to_eof` 仍 true）。
-`src/pdf_baseline.rs`：`PdfBaseline{sig_count, field_names, signer_fps, signer_cns,
-last_sig_sm3, created, revisions}`；签署人身份 = `trust::parse_cert().sha256`。
-新 verdict **`post_baseline_sign`**，排在所有判据最前。UI 文案**必须区分「不是篡改是越权」**
-（原有章一字节没动，说成「篡改」用户会去找「哪段被改了」）。
+`src/pdf_baseline.rs`：字段含 `sig_count`/`field_names`/`signer_fps`/`signer_cns`/
+`last_sig_sm3`/`created`/`revisions`；签署人身份 = `trust::parse_cert().sha256`。
+新 verdict **`post_baseline_sign`** 排最前。UI 文案**必须区分「不是篡改是越权」**
 - ⚠️ **写基线自身会在尾部留未覆盖字节**（+403B）→ 不豁免则每份文件立刻假报
   `appended_allowed`。豁免须同时满足 `baseline 存在 && check().ok && unsigned==0`
 - ⚠️ **`unsigned` 必须扣 `baseline_incr`**，且 **P=1 判据改为「有增量即违规」**
   （原 `!covers_to_eof && P==1` 漏掉合法追加）。**这三处必须一起改**
-- ⚠️ **基线存 `/Info` = 攻击者也能改**。能防「加章不动基线」，**不能防**「加章后删基线键」
-  → 真要抗篡改存服务端/TSA（记忆里「锚点存同目录等于没存」的 PDF 翻版）。
-  `compute()` 与存储层已分离
-- 接口：引擎版 `Set/Get/VerifyAgainst/ClearPdfBaseline`；字节级（服务端批量审计，不依赖引擎）
-  `pdf_baseline_compute/write/check` + `pdf_analyze`
-- 验证：`verify-pdf-baseline.mjs` **30/30**（离线跑 nodejs 目标）
+- ⚠️ **基线存 `/Info` = 攻击者也能改**。能防「加章不动基线」，**不能防**「加章后删基线
+  键」→ 真要抗篡改存服务端/TSA（「锚点存同目录等于没存」的 PDF 翻版）。`compute()` 与
+  存储层已分离
+- 接口：引擎版 `Set/Get/VerifyAgainst/ClearPdfBaseline`；字节级（不依赖引擎，服务端批量审计）
+  `pdf_baseline_compute/write/check` + `pdf_analyze`。验证 `verify-pdf-baseline.mjs` 30/30
 
 ## OFD 保存
 `Doc_0/Signs/Sign_N/{Signature.xml, Seal.esl, SignedValue.dat}`。
-- **两种布局都要支持**（扁平 `Pages/Page_1.xml` vs 目录 `Page_1/Content.xml`）→ **只能读
+- **两种布局**（扁平 `Pages/Page_1.xml` vs 目录 `Page_1/Content.xml`）→ **只能读
   `Document.xml` 的 `<Page ID BaseLoc>`**，绝不拼 `Page_{i}/Content.xml`
 - ⚠️ `Event::Empty` vs `Start`：自闭合元素报 `Empty`，只匹配 Start 会**静默读不到**（章堆 (0,0)）
-- ⚠️ ZIP 漏写不能用 `file_names.contains()`（判空恒真）→ 用「写入前键集合」差集
+- ⚠️ ZIP 漏写不能用 `contains()`（判空恒真）→ 用「写入前键集合」差集
 - `Seal.esl` 图片是 DER 里嵌裸 PNG，按魔数切（`89 50 4E 47`…IEND+4CRC）
-- OFD 分支**不要预生成 PKCS#7**（`ofd_sign` 从不读 `seal.signature`，只白跑一次 SM2）
+- OFD 分支**不要预生成 PKCS#7**（`ofd_sign` 从不读，只白跑一次 SM2）
 
 ## ⚠️ OFD 签名值必须是裸 SES，不能是 PKCS#7
 `GM/T 0099` 7.2.2：`Type="Seal"` 时 `SignedValue.dat` **必须**是 `SES_Signature`
@@ -97,11 +92,10 @@ last_sig_sm3, created, revisions}`；签署人身份 = `trust::parse_cert().sha2
    标签 → 报「无法定位 DocRoot」。须 `ofd_xml[op..]`
 2. 签名编号**不能 `enumerate()` 从 0 数**（每次独立调用 → 永远 `Sign_0/` 覆盖前一枚）→ 扫已有
    `Signs/Sign_<n>/` 取 max+1；`sign_entries` 必须先装载已有 `Signatures.xml`
-3. `Signature.xml` 根 `ID` 必须 == `Signatures.xml` 的 `Signature@ID`（表B.1）；时间/有效期
-   不能硬编码
+3. `Signature.xml` 根 `ID` 必须 == `Signatures@ID`（表B.1）；时间/有效期不能硬编码
 4. **命名空间统一到 `http://www.ofdspec.org/2016`**，且**早于任何摘要计算**。私有 ns 会让
-   `<Signatures>` 继承 → 章可见但无签名入口。**外观走宽松本地名匹配，签名入口严格按命名
-   空间**。不可裸替换（会级联成 `20162016/…`），只改 `xmlns` 属性值区间
+   `<Signatures>` 继承 → 章可见但无签名入口。**外观走本地名匹配，签名入口严格按命名空间**。
+   不可裸替换（会级联成 `20162016/…`），只改 `xmlns` 属性值区间
 5. ID 起点用 `scan_used_ids()` 扫真实 ID（**不能拿 `MaxUnitID` 当起点**，那是上界）
 6. **增量签署固有语义**：后续落章改写 `Document.xml`/`DocumentRes.xml`/`Annotation.xml`，
    前面签名的 CheckValue 必然失效。不是 bug，断言须区分「最后一份」与「历史」
@@ -118,8 +112,8 @@ last_sig_sm3, created, revisions}`；签署人身份 = `trust::parse_cert().sha2
 - 封口**必须无 `StampAnnot`/`<ofd:Seal>`/`Seal.esl`**，否则解析端当落章 → ㊂；
   `parse_one_sign` 返 `ParsedSign::{Seal,NonVisual,Broken}`，无 `StampAnnot` 返 `NonVisual`
 - `References` **覆盖全包**，排除 `Signs/**` 与 `OFD.xml`；**必须在落章嵌入之后**执行
-- 验签**必须用 `raw_data`**，不能用 `original_data`（PDF ByteRange 的预处理前快照，里面
-  压根没有 `Sign_N`）。**`closure_failed` 必须压过「本章签名有效」的绿勾**
+- 验签**必须用 `raw_data`**，不能用 `original_data`（里面压根没有 `Sign_N`）。
+  **`closure_failed` 必须压过「本章签名有效」的绿勾**
 - ⚠️ 锚点**存同目录等于没存** → 前端只 console + 挂 `window.__lastOfdAnchor`
 
 ## 三条渲染硬约束
@@ -148,18 +142,17 @@ last_sig_sm3, created, revisions}`；签署人身份 = `trust::parse_cert().sha2
 **逻辑全在 Rust**，前端只 8 行 CSS。
 - 放 Rust **不为性能**（WASM 改 DOM 同样走 eval，与纯 JS 同速），为**防偏**：`SEAL_W/H` 单一
   来源、夹取规则同源、生命周期绑死 `select_point`/`exit_select_point`
-- `seal.rs` 模块级 `SEAL_W/H`（**120.0 pt**）+ `compute_seal_rect()`，`add_seal` 改调它。
-  JS 侧内联同一套 clamp，参数全由 Rust 注入；用 `__SEAL_W__` 占位符 `.replace()`，**不用
-  `format!`**（raw string 花括号太多）
-- ⚠️ **`elementFromPoint` 命中不到 canvas**（实测命中 `#emptyState`/`.page-flag` → 章不显示，
-  加 `closest()` 兜底治不好）→ 改用 canvas 的 `offsetLeft/Top/Width/Height` **纯数学命中**：
-  布局缓存值，**读它不触发强制布局**（`getBoundingClientRect` 会，68 页下会把落章拖成幻灯片）
+- `seal.rs` 模块级 `SEAL_W/H`（**120.0 pt**）+ `compute_seal_rect()`。JS 侧内联同一套
+  clamp，参数全由 Rust 注入；用 `__SEAL_W__` 占位符 `.replace()`，**不用 `format!`**
+- ⚠️ **`elementFromPoint` 命中不到 canvas**（命中 `#emptyState`/`.page-flag` → 章不显示，加
+  `closest()` 兜底治不好）→ 改用 canvas 的 `offsetLeft/Top/Width/Height` **纯数学命中**：
+  布局缓存值，**读它不触发强制布局**（`getBoundingClientRect` 会，68 页下会拖成幻灯片）
 - mousemove 走 rAF 合并 + `translate3d`；`resize` 置空缓存；`confirmSeal()`/`cancelPick()`
   一行未改，清理全在 `exit_select_point`
 - ⚠️ 顺带修：`__wasm_current_page` 在落章模式下被 `if (S.selecting) return` 跳过同步 → 章落到
   第 1 页左上角；改为命中 canvas 时写回真实页码
-- 验证：`verify-seal-follow.mjs` 28/28；`diag-follow-match.mjs` 预览 vs 真实落章偏差
-  **≤0.5px**。**这条是功能成立的唯一硬指标**
+- 验证：`verify-seal-follow.mjs` 28/28；`diag-follow-match.mjs` 预览 vs 真实落章 **≤0.5px**
+  —— **这条是功能成立的唯一硬指标**
 
 ## ✅ PDF 验签算法分派（2026-12-25 已修）
 ⚠️ **曾误记「SM2 分支未实现」——那是错的**，SM2 早就通了。真问题是**分派维度**：
@@ -169,10 +162,19 @@ last_sig_sm3, created, revisions}`；签署人身份 = `trust::parse_cert().sha2
   `signatureAlgorithm` 分派**；不认识的一律 `signature_checked=false`（→「未知」而非
   「无效」）
 - `sm2_point_from_spki()` **必须校验曲线 OID == sm2p256v1**：SM2 与 P-256 点长度相同
-  （都 65B 非压缩），只看长度会让 P-256 公钥静默去验 SM2 签名
+  （都 65B），只看长度会让 P-256 公钥静默去验 SM2 签名
 - `extract_content()` 补 `o1 == 0` + `b1 <= a2`（防"文件头没人签"）；**但绝不要求
-  `o2+l2 == len`** —— 它验的可能是非末签，卡这个会把正常多签全判无效
+  `o2+l2 == len`** —— 它验的可能是非末签
 - 验证：`verify-pdf-sm2.mjs` **18/18**（关键：断言「篡改后必报无效」，证明算法真在算）
+
+## 保存入口（2026-12-25，下拉已删）
+**格式由文档类型自动决定，不给用户选。** `#btnSave` 单击 → `saveCurrent()` →
+`detectDocFmt(p)`（`GetDocType()` 唯一判据，失败按后缀兜底）。按钮文案由
+`syncSaveButtonLabel()` 写成「保存 PDF」/「保存 OFD」。
+- ⚠️ **删下拉前有个真 bug 被它掩盖**：`btnSave` 回调硬编码 `saveAs('pdf')`，OFD 文档点
+  保存必撞格式守卫报错，用户只能绕去下拉。下拉是「绕过 bug 的补丁」，不是多余功能
+- ⚠️ 格式判据**只有一个出口**（`detectDocFmt`）：保存动作与按钮文案都用它。各处自算一遍
+  就会出现「按钮写 PDF、存下去是 OFD」。文案只改**文本节点**，`innerHTML` 会重建 `<svg>`
 
 ## 待办 / 已知缺口
 - **ECDSA（P-256 等）无实现**：`SigAlg::Ecdsa` 只置 `signature_checked=false`，
